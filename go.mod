@@ -8,10 +8,10 @@ require (
 	github.com/docker/go-units v0.5.0
 	github.com/miekg/dns v1.1.62
 	github.com/projectdiscovery/goleak v0.0.0-20240729222606-a7d18edc33f8
-	github.com/projectdiscovery/hmap v0.0.105
-	github.com/projectdiscovery/networkpolicy v0.1.59
-	github.com/projectdiscovery/retryabledns v1.0.119
-	github.com/projectdiscovery/utils v0.11.15
+	github.com/projectdiscovery/hmap v0.0.106
+	github.com/projectdiscovery/networkpolicy v0.1.60
+	github.com/projectdiscovery/retryabledns v1.0.121
+	github.com/projectdiscovery/utils v0.11.17
 	github.com/refraction-networking/utls v1.8.2
 	github.com/stretchr/testify v1.12.1
 	github.com/zmap/zcrypto v0.0.0-20261015050653-aa1de3126e87
