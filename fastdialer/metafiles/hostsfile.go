@@ -44,6 +44,10 @@ func loadHostsFile(hm *hybrid.HybridMap, max int) error {
 		isIPv6 := netIP.To16() != nil
 
 		for _, host := range hosts {
+			host = NormalizeHost(host)
+			if host == "" {
+				continue
+			}
 			dnsdata, ok := dnsDatas[host]
 			if !ok {
 				dnsdata = retryabledns.DNSData{Host: host}
@@ -106,4 +110,11 @@ func IsComment(raw string) bool {
 // HasComment check if the line has a comment
 func HasComment(raw string) bool {
 	return strings.Contains(raw, CommentChar)
+}
+
+// NormalizeHost returns the key a hostname is stored and looked up under in the
+// hosts file data: host names are case-insensitive and a trailing dot names the
+// same host.
+func NormalizeHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(host), ".")
 }
