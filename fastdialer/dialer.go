@@ -419,7 +419,7 @@ func (d *Dialer) GetDNSDataFromCache(hostname string) (*retryabledns.DNSData, er
 	var dataBytes []byte
 	var ok bool
 	if d.hostsFileData != nil {
-		dataBytes, ok = d.hostsFileData.Get(hostname)
+		dataBytes, ok = d.hostsFileData.Get(metafiles.NormalizeHost(hostname))
 	}
 	if !ok {
 		if d.mDnsCache != nil {
