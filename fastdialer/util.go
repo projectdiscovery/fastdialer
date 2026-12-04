@@ -2,6 +2,7 @@ package fastdialer
 
 import (
 	"crypto/tls"
+	"unicode/utf8"
 
 	ztls "github.com/zmap/zcrypto/tls"
 	"golang.org/x/net/idna"
@@ -102,6 +103,13 @@ func IsTLS13(config interface{}) bool {
 }
 
 func asAscii(hostname string) string {
-	hostnameAscii, _ := idna.ToASCII(hostname)
-	return hostnameAscii
+	// idna leaves an ASCII name as it is, so it is only run on the others;
+	// it runs on every dial and lookup
+	for i := 0; i < len(hostname); i++ {
+		if hostname[i] >= utf8.RuneSelf {
+			hostnameAscii, _ := idna.ToASCII(hostname)
+			return hostnameAscii
+		}
+	}
+	return hostname
 }

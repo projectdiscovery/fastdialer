@@ -36,32 +36,35 @@ const (
 )
 
 type Options struct {
-	BaseResolvers            []string
-	MaxRetries               int
-	HostsFile                bool
-	ResolversFile            bool
-	EnableFallback           bool
-	Allow                    []string
-	Deny                     []string
+	BaseResolvers  []string
+	MaxRetries     int
+	HostsFile      bool
+	ResolversFile  bool
+	EnableFallback bool
+	Allow          []string
+	Deny           []string
 	// Deprecated: has no effect, the dialer validates hosts and IPs, not URLs.
-	AllowSchemeList          []string
+	AllowSchemeList []string
 	// Deprecated: has no effect, the dialer validates hosts and IPs, not URLs.
-	DenySchemeList           []string
-	AllowPortList            []int
-	DenyPortList             []int
-	CacheType                CacheType
-	CacheMemoryMaxItems      int // used by Memory cache type
-	DiskDbType               DiskDBType
-	WithDialerHistory        bool
-	WithCleanup              bool
-	WithTLSData              bool
-	DialerTimeout            time.Duration
-	DialerKeepAlive          time.Duration
-	Dialer                   *net.Dialer
-	ProxyDialer              *proxy.Dialer
-	WithZTLS                 bool
-	SNIName                  string
-	OnBeforeDial             func(hostname, IP, port string)
+	DenySchemeList []string
+	AllowPortList  []int
+	DenyPortList   []int
+	CacheType      CacheType
+	// CacheMemoryMaxItems is the number of names the Memory cache type holds.
+	// Default is [MaxDNSItems].
+	CacheMemoryMaxItems int
+	// Deprecated: has no effect, the dialer history is kept in memory.
+	DiskDbType        DiskDBType
+	WithDialerHistory bool
+	WithCleanup       bool
+	WithTLSData       bool
+	DialerTimeout     time.Duration
+	DialerKeepAlive   time.Duration
+	Dialer            *net.Dialer
+	ProxyDialer       *proxy.Dialer
+	WithZTLS          bool
+	SNIName           string
+	OnBeforeDial      func(hostname, IP, port string)
 	// OnValidateTarget is called after network policy validation and before dialing.
 	// If it returns an error, the target is considered invalid.
 	OnValidateTarget         func(hostname, IP, port string) error
@@ -73,7 +76,10 @@ type Options struct {
 	NetworkPolicy *networkpolicy.NetworkPolicy
 	// optional logger to log errors(like hostfile init error)
 	Logger *log.Logger
-	// optional max temporary errors to mark as permanent
+	// MaxTemporaryErrors is the number of dial timeouts to an address, with
+	// no successful dial in between and each within
+	// MaxTemporaryToPermanentDuration of the last, after which further
+	// timeouts are reported as permanent errors. Both must be set.
 	MaxTemporaryErrors              int
 	MaxTemporaryToPermanentDuration time.Duration
 
@@ -108,6 +114,32 @@ type Options struct {
 	// ZTLSConfig is the config of DialZTLS, and of DialTLS when WithZTLS is
 	// set. Default is [DefaultZTLSConfig].
 	ZTLSConfig *ztls.Config
+
+	// DNSNegativeCacheTTL is how long a name that got a definitive answer
+	// with no address (NXDOMAIN, or NOERROR without A and AAAA records) is
+	// answered from memory instead of being asked again. Resolver failures
+	// are never cached.
+	//
+	// Default is [DefaultNegativeDNSCacheTTL]. A negative value disables the
+	// negative cache.
+	DNSNegativeCacheTTL time.Duration
+
+	// DialErrorCacheTTL is how long the failure of the first dial to an
+	// address is returned to later dials of that address without dialing
+	// again. After it, the address is resolved and dialed anew. Failures
+	// caused by the local machine, such as running out of file descriptors
+	// or local ports, and cancelled dials are never cached.
+	//
+	// Default is [DefaultDialErrorCacheTTL]. A negative value disables the
+	// cache, so every dial is attempted.
+	DialErrorCacheTTL time.Duration
+
+	// DialCacheMaxItems is the number of addresses (network, host and port)
+	// whose dial state is kept between dials: the allowed ips, the result of
+	// the first dial and the TLS quirks of the address.
+	//
+	// Default is [MaxDialCacheSize].
+	DialCacheMaxItems int
 }
 
 // DefaultOptions of the cache
