@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -36,8 +35,13 @@ import (
 var (
 	disableZTLSFallback = false
 	MaxDNSCacheSize     int64
-	MaxDNSItems         = 1024
-	MaxDialCacheSize    = 10000
+	// MaxDNSItems is the number of names the in-memory DNS cache holds when
+	// Options.CacheMemoryMaxItems is not set. The MAX_DNS_ITEMS environment
+	// variable sets it.
+	MaxDNSItems = DefaultMaxDNSItems
+	// MaxDialCacheSize is the number of addresses whose dial state is kept
+	// when Options.DialCacheMaxItems is not set.
+	MaxDialCacheSize = DefaultMaxDialCacheItems
 )
 
 func init() {
@@ -50,7 +54,7 @@ func init() {
 		panic(err)
 	}
 	MaxDNSCacheSize = maxDnsCacheSize
-	MaxDNSItems = env.GetEnvOrDefault("MAX_DNS_ITEMS", 1024)
+	MaxDNSItems = env.GetEnvOrDefault("MAX_DNS_ITEMS", DefaultMaxDNSItems)
 
 	// Register DNS types with gob encoder
 	gob.Register(&dns.SOA{})
@@ -74,14 +78,25 @@ func init() {
 
 // Dialer structure containing data information
 type Dialer struct {
-	options   *Options
+	options *Options
+	// dnsclient asks all the resolvers, the system and the base ones
 	dnsclient *retryabledns.Client
+	// sysClient and baseClient ask the system and the base resolvers alone.
+	// They are set only when both sources have resolvers, see resolve.go.
+	sysClient  *retryabledns.Client
+	baseClient *retryabledns.Client
+	// systemResolvers are the system resolvers, as dnsclient names them in
+	// its answers
+	systemResolvers map[string]struct{}
 	// memory typed cache
 	mDnsCache gcache.Cache[string, *retryabledns.DNSData]
+	// negDnsCache holds the names that recently had no address
+	negDnsCache gcache.Cache[string, struct{}]
 	// memory/disk untyped ([]byte) cache
-	hmDnsCache        *hybrid.HybridMap
-	hostsFileData     *hybrid.HybridMap
-	dialerHistory     *hybrid.HybridMap
+	hmDnsCache    *hybrid.HybridMap
+	hostsFileData *hybrid.HybridMap
+	// dialerHistory maps a hostname to the ip it was last dialed at
+	dialerHistory     gcache.Cache[string, string]
 	dialerTLSData     *hybrid.HybridMap
 	dialer            *net.Dialer
 	proxyDialer       *proxy.Dialer
@@ -90,25 +105,34 @@ type Dialer struct {
 	ndots             int
 	dialCache         gcache.Cache[string, *utils.DialWrap]
 	dialTimeoutErrors gcache.Cache[string, *atomic.Uint32]
+	// dialErrorTTL is Options.DialErrorCacheTTL
+	dialErrorTTL time.Duration
+	// tlsQuirks holds the addresses whose TLS handshake needed a fallback
+	tlsQuirks gcache.Cache[string, tlsQuirk]
 
+	// resolutionsGroup shares a resolution among concurrent lookups of a name
 	resolutionsGroup *singleflight.Group
+	// wrapGroup shares the creation of the DialWrap of an address among
+	// concurrent dials, so they all wait on its first connection
+	wrapGroup singleflight.Group
 }
 
 // NewDialer instance
 func NewDialer(options Options) (*Dialer, error) {
-	var resolvers []string
+	var systemResolvers []string
 	var searchDomains []string
 	var ndots = options.Ndots
 	if ndots <= 0 {
 		ndots = DefaultNdots
 	}
 
-	// Add system resolvers as the first to be tried
+	// the system resolvers are one source of answers, the base resolvers the
+	// other
 	if options.ResolversFile {
 		systemConfig, err := loadResolverFile(options)
 		if err == nil && systemConfig != nil {
 			if len(systemConfig.Resolvers) > 0 {
-				resolvers = systemConfig.Resolvers
+				systemResolvers = systemConfig.Resolvers
 			}
 
 			if len(systemConfig.SearchDomains) > 0 {
@@ -121,17 +145,20 @@ func NewDialer(options Options) (*Dialer, error) {
 		}
 	}
 
-	resolvers = append(resolvers, options.BaseResolvers...)
+	dialCacheSize := options.DialCacheMaxItems
+	if dialCacheSize <= 0 {
+		dialCacheSize = MaxDialCacheSize
+	}
+	dnsCacheSize := options.CacheMemoryMaxItems
+	if dnsCacheSize <= 0 {
+		dnsCacheSize = MaxDNSItems
+	}
+
 	var err error
-	var dialerHistory *hybrid.HybridMap
+	var dialerHistory gcache.Cache[string, string]
 	if options.WithDialerHistory {
-		// we need to use disk to store all the dialed ips
-		dialerHistoryCacheOptions := hybrid.DefaultDiskOptions
-		dialerHistoryCacheOptions.DBType = getHMAPDBType(options)
-		dialerHistory, err = hybrid.New(dialerHistoryCacheOptions)
-		if err != nil {
-			return nil, err
-		}
+		// in memory: a disk store serialised every dial on its write lock
+		dialerHistory = gcache.New[string, string](dialCacheSize).LRU().Build()
 	}
 	// when loading in memory set max size to 10 MB
 	var (
@@ -146,7 +173,7 @@ func NewDialer(options Options) (*Dialer, error) {
 			return nil, err
 		}
 	default: // Memory
-		dnsCache = gcache.New[string, *retryabledns.DNSData](MaxDNSItems).Build()
+		dnsCache = gcache.New[string, *retryabledns.DNSData](dnsCacheSize).Build()
 	}
 
 	var dialerTLSData *hybrid.HybridMap
@@ -180,15 +207,6 @@ func NewDialer(options Options) (*Dialer, error) {
 			options.Logger.Printf("could not load hosts file: %s\n", err)
 		}
 	}
-	dnsclient, err := retryabledns.NewWithOptions(retryabledns.Options{
-		BaseResolvers: resolvers,
-		MaxRetries:    options.MaxRetries,
-		Timeout:       1 * time.Second,
-	})
-	if err != nil {
-		return nil, err
-	}
-
 	var np *networkpolicy.NetworkPolicy
 	if options.NetworkPolicy != nil {
 		np = options.NetworkPolicy
@@ -200,7 +218,6 @@ func NewDialer(options Options) (*Dialer, error) {
 	}
 
 	d := &Dialer{
-		dnsclient:        dnsclient,
 		mDnsCache:        dnsCache,
 		hmDnsCache:       hmDnsCache,
 		hostsFileData:    hostsFileData,
@@ -212,12 +229,27 @@ func NewDialer(options Options) (*Dialer, error) {
 		networkpolicy:    np,
 		searchDomains:    searchDomains,
 		ndots:            ndots,
-		dialCache:        gcache.New[string, *utils.DialWrap](MaxDialCacheSize).Build(),
+		dialCache:        gcache.New[string, *utils.DialWrap](dialCacheSize).Build(),
+		dialErrorTTL:     options.DialErrorCacheTTL,
+		tlsQuirks:        gcache.New[string, tlsQuirk](dialCacheSize).LRU().Build(),
 		resolutionsGroup: &singleflight.Group{},
 	}
 
+	if err := d.initResolvers(systemResolvers, options.BaseResolvers, options.MaxRetries); err != nil {
+		d.Close()
+		return nil, err
+	}
+
+	negativeTTL := options.DNSNegativeCacheTTL
+	if negativeTTL == 0 {
+		negativeTTL = DefaultNegativeDNSCacheTTL
+	}
+	if negativeTTL > 0 {
+		d.negDnsCache = gcache.New[string, struct{}](dnsCacheSize).LRU().Expiration(negativeTTL).Build()
+	}
+
 	if options.MaxTemporaryErrors > 0 && options.MaxTemporaryToPermanentDuration > 0 {
-		d.dialTimeoutErrors = gcache.New[string, *atomic.Uint32](MaxDialCacheSize).Expiration(options.MaxTemporaryToPermanentDuration).Build()
+		d.dialTimeoutErrors = gcache.New[string, *atomic.Uint32](dialCacheSize).Expiration(options.MaxTemporaryToPermanentDuration).Build()
 	}
 
 	return d, nil
@@ -360,11 +392,14 @@ func (d *Dialer) Close() {
 	if d.mDnsCache != nil {
 		d.mDnsCache.Purge()
 	}
+	if d.negDnsCache != nil {
+		d.negDnsCache.Purge()
+	}
 	if d.hmDnsCache != nil {
 		_ = d.hmDnsCache.Close()
 	}
-	if d.options.WithDialerHistory && d.dialerHistory != nil {
-		_ = d.dialerHistory.Close()
+	if d.dialerHistory != nil {
+		d.dialerHistory.Purge()
 	}
 	if d.options.WithTLSData {
 		_ = d.dialerTLSData.Close()
@@ -375,21 +410,22 @@ func (d *Dialer) Close() {
 	if d.dialTimeoutErrors != nil {
 		d.dialTimeoutErrors.Purge()
 	}
+	if d.tlsQuirks != nil {
+		d.tlsQuirks.Purge()
+	}
 	// do not close hosts file as it is meant to be shared
 }
 
 // GetDialedIP returns the ip dialed by the HTTP client
 func (d *Dialer) GetDialedIP(hostname string) string {
-	if !d.options.WithDialerHistory || d.dialerHistory == nil {
+	if d.dialerHistory == nil {
 		return ""
 	}
-	hostname = asAscii(hostname)
-	v, ok := d.dialerHistory.Get(hostname)
-	if ok {
-		return string(v)
+	ip, err := d.dialerHistory.GetIFPresent(asAscii(hostname))
+	if err != nil {
+		return ""
 	}
-
-	return ""
+	return ip
 }
 
 // GetTLSData returns the tls data for a hostname
@@ -425,6 +461,9 @@ func (d *Dialer) GetDNSDataFromCache(hostname string) (*retryabledns.DNSData, er
 		if d.mDnsCache != nil {
 			return d.mDnsCache.GetIFPresent(hostname)
 		}
+		if d.hmDnsCache == nil {
+			return nil, NoDNSDataError
+		}
 
 		dataBytes, ok = d.hmDnsCache.Get(hostname)
 		if !ok {
@@ -435,142 +474,27 @@ func (d *Dialer) GetDNSDataFromCache(hostname string) (*retryabledns.DNSData, er
 	return &data, err
 }
 
-// GetDNSData for the given hostname
+// GetDNSData returns the addresses of hostname. Concurrent calls for one name,
+// and dials of it, share one resolution.
+//
+// A name that does not exist or has no address returns ResolveHostError, a
+// permanent error. A resolution that got no definitive answer, because the
+// resolvers timed out or failed, returns ErrDNSResolveFailed, a temporary one.
+//
+// The answer holds the addresses, CNAMEs, resolvers and status of the name,
+// not the raw DNS messages.
 func (d *Dialer) GetDNSData(hostname string) (*retryabledns.DNSData, error) {
 	hostname = asAscii(hostname)
-	// support http://[::1] http://[::1]:8080
-	// https://datatracker.ietf.org/doc/html/rfc2732
-	// It defines a syntax
-	// for IPv6 addresses and allows the use of "[" and "]" within a URI
-	// explicitly for this reserved purpose.
-	if strings.HasPrefix(hostname, "[") && strings.HasSuffix(hostname, "]") {
-		ipv6host := hostname[1:strings.LastIndex(hostname, "]")]
-		if ip := net.ParseIP(ipv6host); ip != nil {
-			if ip.To16() != nil {
-				return &retryabledns.DNSData{AAAA: []string{ip.To16().String()}}, nil
-			}
-		}
-	}
-	if ip := net.ParseIP(hostname); ip != nil {
-		if ip.To4() != nil {
-			return &retryabledns.DNSData{A: []string{hostname}}, nil
-		}
-		if ip.To16() != nil {
-			return &retryabledns.DNSData{AAAA: []string{hostname}}, nil
-		}
-	}
-
-	var (
-		data *retryabledns.DNSData
-		err  error
-	)
-
-	data, err = d.GetDNSDataFromCache(hostname)
-	if err == nil {
+	if data, ok := d.cachedDNSData(hostname); ok {
 		return data, nil
 	}
-
-	data, err = d.resolveWithSearch(hostname)
+	data, err, _ := d.resolutionsGroup.Do(hostname, func() (any, error) {
+		return d.resolveAndCache(hostname)
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if data == nil {
-		return nil, ResolveHostError
-	}
-
-	// normalize host to original input for caching/telemetry consistency.
-	data.Host = hostname
-
-	if len(data.A)+len(data.AAAA) > 0 {
-		if d.mDnsCache != nil {
-			if setErr := d.mDnsCache.Set(hostname, data); setErr != nil {
-				return nil, setErr
-			}
-		}
-
-		if d.hmDnsCache != nil {
-			b, errX := data.Marshal()
-			if errX != nil {
-				return nil, errX
-			}
-
-			if setErr := d.hmDnsCache.Set(hostname, b); setErr != nil {
-				return nil, setErr
-			}
-		}
-	}
-
-	return data, nil
-}
-
-// resolveWithSearch replicates resolv.conf search + ndots behavior before hitting DNS.
-func (d *Dialer) resolveWithSearch(hostname string) (*retryabledns.DNSData, error) {
-	// absolute names or trailing dot skip search-domain expansion.
-	if before, ok := strings.CutSuffix(hostname, "."); ok {
-		trimmed := before
-		return d.dnsclient.Resolve(trimmed)
-	}
-
-	dotCount := strings.Count(hostname, ".")
-	var candidates []string
-
-	seen := make(map[string]struct{})
-	addCandidate := func(name string) {
-		if _, ok := seen[name]; ok {
-			return
-		}
-
-		seen[name] = struct{}{}
-		candidates = append(candidates, name)
-	}
-
-	if dotCount >= d.ndots {
-		addCandidate(hostname)
-	}
-
-	for _, domain := range d.searchDomains {
-		domain = strings.TrimSuffix(domain, ".")
-		if domain == "" {
-			continue
-		}
-
-		candidate := hostname + "." + domain
-		addCandidate(candidate)
-	}
-
-	// final absolute attempt.
-	addCandidate(hostname)
-
-	var lastErr error
-	for _, name := range candidates {
-		data, err := d.dnsclient.Resolve(name)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		if data != nil && (len(data.A) > 0 || len(data.AAAA) > 0) {
-			return data, nil
-		}
-
-		// if no A/AAAA but no error, keep trying other candidates.
-	}
-
-	if d.options.EnableFallback {
-		data, err := d.dnsclient.ResolveWithSyscall(hostname)
-		if err == nil {
-			return data, nil
-		}
-
-		lastErr = err
-	}
-
-	if lastErr != nil {
-		return nil, lastErr
-	}
-
-	return nil, ResolveHostError
+	return data.(*retryabledns.DNSData), nil
 }
 
 var MaxDialerTimeout = time.Minute
@@ -586,13 +510,4 @@ func (d *Dialer) GetTimeout() time.Duration {
 		to = MinDialerTimeout
 	}
 	return to
-}
-
-func getHMAPDBType(options Options) hybrid.DBType {
-	switch options.DiskDbType {
-	case Pogreb:
-		return hybrid.PogrebDB
-	default:
-		return hybrid.LevelDB
-	}
 }

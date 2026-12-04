@@ -15,3 +15,8 @@ var (
 	AsciiConversionError  = errkit.New("could not convert hostname to ASCII")
 	ErrDialTimeout        = errkit.New("dial timeout").SetKind(errkit.ErrKindNetworkTemporary)
 )
+
+// ErrDNSResolveFailed is returned when no resolver answered a lookup
+// definitively, because they timed out or failed (SERVFAIL, REFUSED). Unlike
+// ResolveHostError, it does not say the name has no address.
+var ErrDNSResolveFailed = errkit.New("dns resolution failed").SetKind(errkit.ErrKindNetworkTemporary)

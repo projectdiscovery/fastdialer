@@ -2,6 +2,8 @@ package utils
 
 import (
 	"context"
+	"errors"
+	"iter"
 	"net"
 	"slices"
 	"sync"
@@ -16,9 +18,10 @@ import (
 // DialWrap is a net dialer wrapper optimized for dialing hostnames with multiple IPs.
 // It attempts the first dial in parallel, blocking all other dials until this first dial is complete.
 // If multiple connections are established during this first parallel dial, they are randomly distributed to
-// all paused dials. If the first dial was successful or failed due to temporary reason like context cancellation,
-// new connections are created as needed. if it was a permanent error like port being filtered new connections
-// are not created and that permanent error is returned.
+// all paused dials. If the first dial was successful, or failed for a reason that says nothing about the
+// target (the dial was cancelled, or the local machine ran out of file descriptors or ports), new connections
+// are created as needed. If the target refused or did not answer, that error is returned to later dials,
+// without dialing, until it expires (see SetErrorCacheTTL).
 //
 // when dialing new connections after first dial, a happy eyeballs algorithm is used to establish new connections
 // Happy Eyeballs Algo =
@@ -36,9 +39,15 @@ import (
 // Error constants
 var (
 	// errGotConnection has already been established
-	ErrInflightCancel       = errkit.New("context cancelled before establishing connection")
-	ErrNoIPs                = errkit.New("no ips provided in dialWrap")
+	ErrInflightCancel = errkit.New("context cancelled before establishing connection")
+	ErrNoIPs          = errkit.New("no ips provided in dialWrap")
+	// ErrPortClosedOrFiltered is the error of a first dial that every ip of
+	// the target refused or had no route to. Despite its name, it is not
+	// returned for a target that did not answer, see ErrPortFiltered.
 	ErrPortClosedOrFiltered = errkit.New("port closed or filtered").SetKind(errkit.ErrKindNetworkPermanent)
+	// ErrPortFiltered is the error of a first dial that did not get an
+	// answer, such as a timeout. It is temporary: the target may answer later.
+	ErrPortFiltered = errkit.New("port filtered or not responding").SetKind(errkit.ErrKindNetworkTemporary)
 
 	// ExpireConnAfter is the default duration after which a cached connection
 	// expires.
@@ -54,6 +63,11 @@ const (
 	// This is used when Options.ConnectionCacheExpiry is not set.
 	// Use the SetExpireConnAfter method to adjust.
 	DefaultConnExpiry = time.Duration(10) * time.Second
+
+	// DefaultErrorCacheTTL is the default duration for which the error of
+	// the first dial is returned to later dials. Use the SetErrorCacheTTL
+	// method to adjust.
+	DefaultErrorCacheTTL = 30 * time.Second
 )
 
 // dialResult represents the result of a dial operation
@@ -69,16 +83,28 @@ type dialResult struct {
 // to given ips. This implementation retains the original
 // Happy Eyeballs algorithm and dual stack support.
 type DialWrap struct {
-	dialer  *net.Dialer
-	ipv4    []net.IP
-	ipv6    []net.IP
-	ips     []net.IP
-	network string
-	address string
-	port    string
+	dialer *net.Dialer
+	ips    []net.IP
+	// ipStrs are the ips as strings, and the addrs* the ip:port addresses
+	// dialed, all computed once so a dial doesn't format them again
+	ipStrs    []string
+	addrs     []string
+	addrsIPv4 []string
+	addrsIPv6 []string
+	network   string
+	address   string
+	port      string
 
 	// expireConnAfter is the duration after which a cached connection expires.
 	expireConnAfter time.Duration
+	// errTTL is how long the error of the first connection is returned to
+	// later dials; zero or negative means never.
+	errTTL time.Duration
+	// errUntil is when the cached error of the first connection expires, in
+	// unix nanoseconds, or 0 when no error is cached.
+	errUntil atomic.Int64
+	// onAttempt is called with the result of each dial the wrap makes.
+	onAttempt func(error)
 
 	// all connections blocks until a first connection is established
 	// subsequent calls will behave upon first result
@@ -94,37 +120,46 @@ type DialWrap struct {
 
 // NewDialWrap creates a new dial wrap instance and returns it.
 func NewDialWrap(dialer *net.Dialer, ips []string, network, address, port string) (*DialWrap, error) {
-	var ipv4, valid, ipv6 []net.IP
-	for _, ip := range ips {
-		if iputil.IsIP(ip) {
-			valid = append(valid, net.ParseIP(ip))
-			if iputil.IsIPv4(ip) {
-				ipv4 = append(ipv4, net.ParseIP(ip))
-			} else {
-				ipv6 = append(ipv6, net.ParseIP(ip))
-			}
-		}
-	}
-	if len(valid) == 0 {
-		return nil, ErrNoIPs
-	}
-	return &DialWrap{
+	d := &DialWrap{
 		dialer:                   dialer,
-		ipv4:                     ipv4,
-		ipv6:                     ipv6,
-		ips:                      valid,
 		expireConnAfter:          DefaultConnExpiry,
+		errTTL:                   DefaultErrorCacheTTL,
 		completedFirstConnection: &atomic.Bool{},
 		busyFirstConnection:      &atomic.Bool{},
 		network:                  network,
 		address:                  address,
 		port:                     port,
 		firstConnCond:            sync.NewCond(&sync.Mutex{}),
-	}, nil
+	}
+	for _, ip := range ips {
+		parsed := net.ParseIP(ip)
+		if parsed == nil {
+			continue
+		}
+		ipStr := parsed.String()
+		addr := net.JoinHostPort(ipStr, port)
+		d.ips = append(d.ips, parsed)
+		d.ipStrs = append(d.ipStrs, ipStr)
+		d.addrs = append(d.addrs, addr)
+		if iputil.IsIPv4(ip) {
+			d.addrsIPv4 = append(d.addrsIPv4, addr)
+		} else {
+			d.addrsIPv6 = append(d.addrsIPv6, addr)
+		}
+	}
+	if len(d.ips) == 0 {
+		return nil, ErrNoIPs
+	}
+	return d, nil
 }
 
 // DialContext is the main entry point for dialing
 func (d *DialWrap) DialContext(ctx context.Context, _ string, _ string) (net.Conn, error) {
+	// Once the first connection completed, a dial needs no coordination with
+	// it, nor the goroutine and channel of hasCompletedFirstConnection.
+	if d.completedFirstConnection.Load() {
+		return d.dialAfterFirst(ctx)
+	}
 	// The caller that starts the first connection waits for it alone. Its
 	// completion is signalled before the connection is handed over, so also
 	// waiting on that signal could dial again and leak the first connection.
@@ -132,24 +167,17 @@ func (d *DialWrap) DialContext(ctx context.Context, _ string, _ string) (net.Con
 		select {
 		case res, ok := <-first:
 			if !ok {
-				// closed channel so depending on the error
-				// either dial new or return the error
-				if d.err == nil {
-					return d.dial(ctx)
-				}
-				return nil, d.err
+				return d.dialAfterFirst(ctx)
 			}
 			if res.Conn != nil {
 				// check expiry
 				if res.expiry.Before(time.Now()) {
 					_ = res.Close()
-					return d.dial(ctx)
+					return d.dialAfterFirst(ctx)
 				}
 				return res.Conn, nil
 			}
-			if d.err != nil {
-				return nil, d.err
-			}
+			// the error of this caller's own first dial
 			return nil, res.error
 		case <-ctx.Done():
 			go closeDialResults(first)
@@ -158,18 +186,60 @@ func (d *DialWrap) DialContext(ctx context.Context, _ string, _ string) (net.Con
 	}
 	select {
 	case <-d.hasCompletedFirstConnection(ctx):
-		// if first connection completed and it failed due to other reasons
-		// and not due to context cancellation
-		d.firstConnCond.L.Lock()
-		err := d.err
-		d.firstConnCond.L.Unlock()
-
-		if err != nil && !errkit.Is(err, ErrInflightCancel) && !errkit.Is(err, context.Canceled) {
-			return nil, err
-		}
-		return d.dial(ctx)
+		return d.dialAfterFirst(ctx)
 	case <-ctx.Done():
 		return nil, errkit.Append(ErrInflightCancel, ctx.Err())
+	}
+}
+
+// dialAfterFirst dials once the first connection has completed. While the
+// error of the first connection is cached it returns that error instead.
+func (d *DialWrap) dialAfterFirst(ctx context.Context) (net.Conn, error) {
+	if err := d.cachedErr(); err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		// gave up while waiting for the first connection: nothing was dialed
+		return nil, errkit.Append(ErrInflightCancel, ctx.Err())
+	}
+	start := time.Now()
+	conn, err := d.dial(ctx)
+	switch {
+	case err == nil:
+	case gaveUp(ctx, start):
+		err = errkit.Append(ErrInflightCancel, ctx.Err())
+	default:
+		// the same error a first dial failing this way returns
+		err, _ = dialError(addressErrors(ctx, []error{err}))
+	}
+	d.reportAttempt(err)
+	return conn, err
+}
+
+// cachedErr returns the error of the first connection while it is cached.
+func (d *DialWrap) cachedErr() error {
+	until := d.errUntil.Load()
+	if until == 0 || time.Now().UnixNano() >= until {
+		return nil
+	}
+	d.firstConnCond.L.Lock()
+	defer d.firstConnCond.L.Unlock()
+	return d.err
+}
+
+// Expired reports whether the first connection failed and the error it
+// cached has expired. A dialer that keeps wraps should then replace this one,
+// so the next dial resolves and connects anew.
+func (d *DialWrap) Expired() bool {
+	until := d.errUntil.Load()
+	return until != 0 && time.Now().UnixNano() >= until
+}
+
+// reportAttempt passes the result of a dial the wrap made to the attempt
+// hook.
+func (d *DialWrap) reportAttempt(err error) {
+	if d.onAttempt != nil {
+		d.onAttempt(err)
 	}
 }
 
@@ -190,21 +260,28 @@ func (d *DialWrap) doFirstConnection(ctx context.Context) chan *dialResult {
 	}
 	now := time.Now()
 
-	size := len(d.ipv4) + len(d.ipv6)
+	size := len(d.addrs)
 	ch := make(chan *dialResult, size)
 
 	// dial parallel
 	go func() {
 		defer close(ch)
 
-		conns, err := d.dialAllParallel(ctx)
+		conns, cache, err := d.dialAllParallel(ctx)
 
 		d.firstConnCond.L.Lock()
 		d.SetFirstConnectionDuration(time.Since(now))
+		d.err = err
+		if err != nil && cache && d.errTTL > 0 {
+			// stored before the completion flag, which the fast path of
+			// DialContext reads without the lock
+			d.errUntil.Store(time.Now().Add(d.errTTL).UnixNano())
+		}
 		d.completedFirstConnection.Store(true)
 		d.firstConnCond.Broadcast()
-		d.err = err
 		d.firstConnCond.L.Unlock()
+
+		d.reportAttempt(err)
 
 		if err != nil {
 			ch <- &dialResult{error: err}
@@ -244,7 +321,12 @@ func (d *DialWrap) hasCompletedFirstConnection(ctx context.Context) chan struct{
 // dialAllParallel connects to all the given addresses in parallel, returning
 // immediately when the first successful connection is established.
 // Remaining dial attempts are canceled to avoid unnecessary delays.
-func (d *DialWrap) dialAllParallel(ctx context.Context) ([]*dialResult, error) {
+//
+// When every dial fails, it reports whether later dials may be answered with
+// the error: not when the dial was cancelled or the local machine ran out of
+// a resource, since that says nothing about the target.
+func (d *DialWrap) dialAllParallel(ctx context.Context) ([]*dialResult, bool, error) {
+	callerCtx, start := ctx, time.Now()
 	// check / adjust deadline
 	deadline := d.deadline(ctx, time.Now())
 	if !deadline.IsZero() {
@@ -258,67 +340,123 @@ func (d *DialWrap) dialAllParallel(ctx context.Context) ([]*dialResult, error) {
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	defer dialCancel()
 
-	numIPs := len(d.ipv4) + len(d.ipv6)
+	numIPs := len(d.addrs)
 	rec := make(chan *dialResult, numIPs)
 
-	for _, ip := range d.ips {
-		go func(ipx net.IP) {
+	for _, addr := range d.addrs {
+		go func(addr string) {
 			select {
 			case <-dialCtx.Done():
 				rec <- &dialResult{error: errkit.Append(ErrInflightCancel, dialCtx.Err())}
 			default:
-				c, err := d.dialer.DialContext(dialCtx, d.network, net.JoinHostPort(ipx.String(), d.port))
+				c, err := d.dialer.DialContext(dialCtx, d.network, addr)
 				rec <- &dialResult{Conn: c, error: err, expiry: time.Now().Add(d.expireConnAfter)}
 			}
-		}(ip)
+		}(addr)
 	}
 
 	var conns []*dialResult
-	var errs []*dialResult
+	var errs []error
 	received := 0
 
+	// Every result is read, rather than returning when ctx is done: the
+	// timeout of the dialer is the deadline of ctx, so a dial that timed out
+	// would otherwise look like one the caller gave up on, and a connection
+	// that arrived meanwhile would be left open. The dials stop with dialCtx,
+	// a child of ctx, so this returns promptly once ctx is done.
 	for received < numIPs {
-		select {
-		case result := <-rec:
-			received++
-			if result.Conn != nil {
-				conns = append(conns, result)
+		result := <-rec
+		received++
+		if result.Conn != nil {
+			conns = append(conns, result)
 
-				dialCancel()
-				go func() {
-					for i := received; i < numIPs; i++ {
-						if r := <-rec; r.Conn != nil {
-							_ = r.Close()
-						}
+			dialCancel()
+			go func() {
+				for i := received; i < numIPs; i++ {
+					if r := <-rec; r.Conn != nil {
+						_ = r.Close()
 					}
-				}()
-
-				return conns, nil
-			} else {
-				if !errkit.Is(result.error, ErrInflightCancel) && !errkit.Is(result.error, context.Canceled) {
-					errs = append(errs, result)
 				}
-			}
-		case <-ctx.Done():
-			return nil, errkit.Append(ErrInflightCancel, ctx.Err())
+			}()
+
+			return conns, false, nil
+		}
+		errs = append(errs, result.error)
+	}
+
+	if gaveUp(callerCtx, start) {
+		// the dial says nothing about the address
+		return nil, false, errkit.Append(ErrInflightCancel, callerCtx.Err())
+	}
+	err, cache := dialError(addressErrors(callerCtx, errs))
+	return nil, cache, err
+}
+
+// minTimeoutBudget is the least time a dial must have had for its deadline
+// to say that the address doesn't answer. It is below the shortest timeout of
+// fastdialer's Dialer, one second, whose deadline is set a moment before the
+// dial starts.
+const minTimeoutBudget = 500 * time.Millisecond
+
+// gaveUp reports whether ctx ended a dial started at start for a reason that
+// says nothing about the address: a cancel, or a deadline that left the dial
+// less than minTimeoutBudget, as when the caller had spent its time on
+// something else. The timeout of a dial is often the deadline of ctx, set by
+// the caller or by fastdialer's Dialer, so a deadline the dial had time for
+// is a timeout like any other.
+func gaveUp(ctx context.Context, start time.Time) bool {
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || deadline.Sub(start) >= minTimeoutBudget {
+		return false
+	}
+	// A short deadline: the dial gave up if it ran into it. The socket
+	// times out at the deadline of ctx, at times a moment before ctx is
+	// done, so the clock tells rather than ctx.Err.
+	return !time.Now().Before(deadline.Add(-time.Millisecond))
+}
+
+// addressErrors returns errs, the errors of dials that ended with ctx done
+// when the caller didn't give up, as the timeouts they are: a dial stopped by
+// the deadline of ctx may have been reported as cancelled.
+func addressErrors(ctx context.Context, errs []error) []error {
+	if ctx.Err() == nil {
+		return errs
+	}
+	timeouts := make([]error, 0, len(errs)+1)
+	for _, err := range errs {
+		if !errkit.Is(err, ErrInflightCancel) && !errors.Is(err, context.Canceled) {
+			timeouts = append(timeouts, err)
 		}
 	}
+	return append(timeouts, context.DeadlineExceeded)
+}
 
-	if len(errs) == 0 {
-		return nil, ErrInflightCancel
-	}
-
+// dialError returns the error of a dial whose attempts failed with errs, and
+// whether it says something about the target, so that later dials may be
+// answered with it: a refused connection or a missing route on every ip is
+// ErrPortClosedOrFiltered, any other failure ErrPortFiltered, while a
+// cancelled dial or a failure of the local machine is returned as it is.
+func dialError(errs []error) (error, bool) {
 	var finalErr error
-	for _, v := range errs {
-		finalErr = errkit.Append(finalErr, v.error)
+	for _, err := range errs {
+		finalErr = errkit.Append(finalErr, err)
 	}
-
-	// If not inflight cancel then it is a permanent error (port closed/filtered)
-	if !errkit.Is(finalErr, ErrInflightCancel) {
-		return nil, errkit.Append(ErrPortClosedOrFiltered, finalErr)
+	switch classifyDialErrors(errs) {
+	case dialErrCanceled:
+		if finalErr == nil {
+			return ErrInflightCancel, false
+		}
+		return errkit.Append(ErrInflightCancel, finalErr), false
+	case dialErrLocal:
+		return finalErr, false
+	case dialErrClosed:
+		return errkit.Append(ErrPortClosedOrFiltered, finalErr), true
+	default:
+		return errkit.Append(ErrPortFiltered, finalErr), true
 	}
-
-	return nil, finalErr
 }
 
 // dial is the main dialing function
@@ -332,10 +470,10 @@ func (d *DialWrap) dial(ctx context.Context) (net.Conn, error) {
 		}
 	}
 
-	if d.network == "tcp" && d.dualStack() {
-		return d.dialParallel(ctx, d.ipv4, d.ipv6, d.network, d.port)
+	if d.network == "tcp" && d.dualStack() && len(d.addrsIPv4) > 0 && len(d.addrsIPv6) > 0 {
+		return d.dialParallel(ctx, d.addrsIPv4, d.addrsIPv6, d.network)
 	}
-	return d.dialParallel(ctx, d.ips, nil, d.network, d.port)
+	return d.dialSerial(ctx, d.addrs, d.network)
 }
 
 // deadline returns the earliest of:
@@ -381,9 +519,9 @@ func (d *DialWrap) fallbackDelay() time.Duration {
 // head start. It returns the first established connection and
 // closes the others. Otherwise it returns an error from the first
 // primary address.
-func (d *DialWrap) dialParallel(ctx context.Context, primaries, fallbacks []net.IP, network string, port string) (net.Conn, error) {
+func (d *DialWrap) dialParallel(ctx context.Context, primaries, fallbacks []string, network string) (net.Conn, error) {
 	if len(fallbacks) == 0 {
-		return d.dialSerial(ctx, primaries, network, port)
+		return d.dialSerial(ctx, primaries, network)
 	}
 
 	returned := make(chan struct{})
@@ -396,7 +534,7 @@ func (d *DialWrap) dialParallel(ctx context.Context, primaries, fallbacks []net.
 		if !primary {
 			ras = fallbacks
 		}
-		c, err := d.dialSerial(ctx, ras, network, port)
+		c, err := d.dialSerial(ctx, ras, network)
 		select {
 		case results <- dialResult{Conn: c, error: err, primary: primary, done: true}:
 		case <-returned:
@@ -452,21 +590,26 @@ func (d *DialWrap) IPs() []net.IP {
 	return slices.Clone(d.ips)
 }
 
+// AllIPs yields the ips of the target as strings, without copying them.
+func (d *DialWrap) AllIPs() iter.Seq[string] {
+	return slices.Values(d.ipStrs)
+}
+
 // Address returns ip and port of the target
 // if multiple ips are present, it returns the first one
 func (d *DialWrap) Address() (string, string) {
-	if len(d.ips) == 0 {
+	if len(d.ipStrs) == 0 {
 		return "", ""
 	}
-	return d.ips[0].String(), d.port
+	return d.ipStrs[0], d.port
 }
 
 // dialSerial connects to a list of addresses in sequence, returning
 // either the first successful connection, or the first error.
-func (d *DialWrap) dialSerial(ctx context.Context, ras []net.IP, network, port string) (net.Conn, error) {
+func (d *DialWrap) dialSerial(ctx context.Context, addrs []string, network string) (net.Conn, error) {
 	var firstErr error // The error from the first address is most relevant.
 
-	for _, ra := range ras {
+	for _, addr := range addrs {
 		select {
 		case <-ctx.Done():
 			// improve this error message
@@ -474,7 +617,7 @@ func (d *DialWrap) dialSerial(ctx context.Context, ras []net.IP, network, port s
 		default:
 		}
 
-		c, err := d.dialer.DialContext(ctx, network, net.JoinHostPort(ra.String(), port))
+		c, err := d.dialer.DialContext(ctx, network, addr)
 		if err == nil {
 			return c, nil
 		}
@@ -521,4 +664,22 @@ func (d *DialWrap) SetExpireConnAfter(dur time.Duration) {
 	}
 
 	d.expireConnAfter = dur
+}
+
+// SetErrorCacheTTL sets how long the error of a failed first connection is
+// returned to later dials without dialing. If dur is 0,
+// [DefaultErrorCacheTTL] is used; if it is negative, every dial is attempted.
+// It must be called before the first dial.
+func (d *DialWrap) SetErrorCacheTTL(dur time.Duration) {
+	if dur == 0 {
+		dur = DefaultErrorCacheTTL
+	}
+	d.errTTL = dur
+}
+
+// SetAttemptHook sets a function called with the result of each dial the wrap
+// makes, nil on success. It is not called for the errors the wrap returns
+// without dialing. It must be called before the first dial.
+func (d *DialWrap) SetAttemptHook(fn func(err error)) {
+	d.onAttempt = fn
 }
