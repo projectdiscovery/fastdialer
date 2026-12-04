@@ -279,17 +279,17 @@ func (d *Dialer) dialWrap(ctx context.Context, opts *dialOptions) (*utils.DialWr
 		return dw, nil
 	}
 	flight := *opts
-	results := d.wrapGroup.DoChan(opts.key, func() (any, error) {
+	results := d.wrapGroup.DoChan(opts.key, shareFlight(func() (any, error) {
 		// shared by every dial in the flight, so not cancelled with the
 		// dial that started it
 		return d.newDialWrap(context.WithoutCancel(ctx), &flight)
-	})
+	}))
 	select {
 	case res := <-results:
 		if res.Err != nil {
 			return nil, res.Err
 		}
-		return res.Val.(*utils.DialWrap), nil
+		return flightValue(res.Val).(*utils.DialWrap), nil
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	}
@@ -303,8 +303,9 @@ func (d *Dialer) cachedDialWrap(opts *dialOptions) (*utils.DialWrap, bool) {
 		return nil, false
 	}
 	if dw.Expired() {
-		// the error of its first dial expired: resolve and dial anew
-		d.dialCache.Remove(opts.key)
+		// the error of its first dial expired: resolve and dial anew. The
+		// flight that does replaces it in the cache; removing it here could
+		// remove the wrap another flight just cached instead.
 		return nil, false
 	}
 	// OnValidateTarget may reject a target it allowed when it was cached;
@@ -421,7 +422,7 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 			if quirks&quirkNoALPN != 0 && defaultConfig {
 				tlsconfigCopy.NextProtos = nil
 			}
-			if quirks&quirkZTLS != 0 && d.ztlsAllowed(tlsconfigCopy) {
+			if quirks&quirkZTLS != 0 && defaultConfig && d.ztlsAllowed(tlsconfigCopy) {
 				if ztlsConn, ztlsErr := d.dialZTLSFallback(ctx, l4, opts, hostPort, tlsconfigCopy); ztlsErr == nil {
 					return ztlsConn, nil
 				}
@@ -451,7 +452,11 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 					if ztlsErr != nil {
 						return nil, errkit.Join(errkit.Wrap(err, "could not tls handshake"), errkit.Wrap(ztlsErr, "ztls fallback failed"))
 					}
-					d.addTLSQuirk(opts.key, quirkZTLS)
+					if defaultConfig {
+						// remembered per address, so only for the dialer's
+						// own config: another config may not need it
+						d.addTLSQuirk(opts.key, quirkZTLS)
+					}
 					return ztlsConn, nil
 				}
 				return nil, errkit.Wrap(err, "could not tls handshake")
@@ -769,6 +774,8 @@ func (d *Dialer) recordDialAttempt(key string, err error) {
 	switch {
 	case err == nil:
 		d.dialTimeoutErrors.Remove(key)
+	case errkit.Is(err, utils.ErrInflightCancel):
+		// the caller gave up: says nothing about the address
 	case utils.IsTimeout(err):
 		count, getErr := d.dialTimeoutErrors.GetIFPresent(key)
 		if getErr != nil {
@@ -819,4 +826,31 @@ func (d *Dialer) validatePort(port int) bool {
 		return false
 	}
 	return true
+}
+
+// flightPanic carries a panic out of the function of a shared flight.
+// singleflight's DoChan runs the function in a goroutine of its own and
+// re-raises a panic there, where no caller can recover it.
+type flightPanic struct{ value any }
+
+// shareFlight wraps fn, the function of a shared flight, so that a panic in
+// it, of a callback for example, is handed to every caller of the flight.
+func shareFlight(fn func() (any, error)) func() (any, error) {
+	return func() (v any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				v, err = flightPanic{value: r}, nil
+			}
+		}()
+		return fn()
+	}
+}
+
+// flightValue returns the value of a shared flight, re-raising in the
+// caller's goroutine a panic of its function.
+func flightValue(v any) any {
+	if p, ok := v.(flightPanic); ok {
+		panic(p.value)
+	}
+	return v
 }

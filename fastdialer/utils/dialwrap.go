@@ -2,6 +2,7 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"net"
 	"slices"
@@ -201,12 +202,17 @@ func (d *DialWrap) dialAfterFirst(ctx context.Context) (net.Conn, error) {
 		// gave up while waiting for the first connection: nothing was dialed
 		return nil, errkit.Append(ErrInflightCancel, ctx.Err())
 	}
+	start := time.Now()
 	conn, err := d.dial(ctx)
-	d.reportAttempt(err)
-	if err != nil {
+	switch {
+	case err == nil:
+	case gaveUp(ctx, start):
+		err = errkit.Append(ErrInflightCancel, ctx.Err())
+	default:
 		// the same error a first dial failing this way returns
-		err, _ = dialError([]error{err})
+		err, _ = dialError(addressErrors(ctx, []error{err}))
 	}
+	d.reportAttempt(err)
 	return conn, err
 }
 
@@ -320,6 +326,7 @@ func (d *DialWrap) hasCompletedFirstConnection(ctx context.Context) chan struct{
 // the error: not when the dial was cancelled or the local machine ran out of
 // a resource, since that says nothing about the target.
 func (d *DialWrap) dialAllParallel(ctx context.Context) ([]*dialResult, bool, error) {
+	callerCtx, start := ctx, time.Now()
 	// check / adjust deadline
 	deadline := d.deadline(ctx, time.Now())
 	if !deadline.IsZero() {
@@ -352,35 +359,79 @@ func (d *DialWrap) dialAllParallel(ctx context.Context) ([]*dialResult, bool, er
 	var errs []error
 	received := 0
 
+	// Every result is read, rather than returning when ctx is done: the
+	// timeout of the dialer is the deadline of ctx, so a dial that timed out
+	// would otherwise look like one the caller gave up on, and a connection
+	// that arrived meanwhile would be left open. The dials stop with dialCtx,
+	// a child of ctx, so this returns promptly once ctx is done.
 	for received < numIPs {
-		select {
-		case result := <-rec:
-			received++
-			if result.Conn != nil {
-				conns = append(conns, result)
+		result := <-rec
+		received++
+		if result.Conn != nil {
+			conns = append(conns, result)
 
-				dialCancel()
-				go func() {
-					for i := received; i < numIPs; i++ {
-						if r := <-rec; r.Conn != nil {
-							_ = r.Close()
-						}
+			dialCancel()
+			go func() {
+				for i := received; i < numIPs; i++ {
+					if r := <-rec; r.Conn != nil {
+						_ = r.Close()
 					}
-				}()
-
-				return conns, false, nil
-			} else {
-				if !errkit.Is(result.error, ErrInflightCancel) && !errkit.Is(result.error, context.Canceled) {
-					errs = append(errs, result.error)
 				}
-			}
-		case <-ctx.Done():
-			return nil, false, errkit.Append(ErrInflightCancel, ctx.Err())
+			}()
+
+			return conns, false, nil
 		}
+		errs = append(errs, result.error)
 	}
 
-	err, cache := dialError(errs)
+	if gaveUp(callerCtx, start) {
+		// the dial says nothing about the address
+		return nil, false, errkit.Append(ErrInflightCancel, callerCtx.Err())
+	}
+	err, cache := dialError(addressErrors(callerCtx, errs))
 	return nil, cache, err
+}
+
+// minTimeoutBudget is the least time a dial must have had for its deadline
+// to say that the address doesn't answer. It is below the shortest timeout of
+// fastdialer's Dialer, one second, whose deadline is set a moment before the
+// dial starts.
+const minTimeoutBudget = 500 * time.Millisecond
+
+// gaveUp reports whether ctx ended a dial started at start for a reason that
+// says nothing about the address: a cancel, or a deadline that left the dial
+// less than minTimeoutBudget, as when the caller had spent its time on
+// something else. The timeout of a dial is often the deadline of ctx, set by
+// the caller or by fastdialer's Dialer, so a deadline the dial had time for
+// is a timeout like any other.
+func gaveUp(ctx context.Context, start time.Time) bool {
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || deadline.Sub(start) >= minTimeoutBudget {
+		return false
+	}
+	// A short deadline: the dial gave up if it ran into it. The socket
+	// times out at the deadline of ctx, at times a moment before ctx is
+	// done, so the clock tells rather than ctx.Err.
+	return !time.Now().Before(deadline.Add(-time.Millisecond))
+}
+
+// addressErrors returns errs, the errors of dials that ended with ctx done
+// when the caller didn't give up, as the timeouts they are: a dial stopped by
+// the deadline of ctx may have been reported as cancelled.
+func addressErrors(ctx context.Context, errs []error) []error {
+	if ctx.Err() == nil {
+		return errs
+	}
+	timeouts := make([]error, 0, len(errs)+1)
+	for _, err := range errs {
+		if !errkit.Is(err, ErrInflightCancel) && !errors.Is(err, context.Canceled) {
+			timeouts = append(timeouts, err)
+		}
+	}
+	return append(timeouts, context.DeadlineExceeded)
 }
 
 // dialError returns the error of a dial whose attempts failed with errs, and

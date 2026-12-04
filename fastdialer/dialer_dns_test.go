@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -304,4 +305,64 @@ func TestDialStopsWaitingOnResolution(t *testing.T) {
 	_, err := d.Dial(ctx, "tcp", "slow.test:80")
 	require.Error(t, err)
 	require.Less(t, time.Since(start), 300*time.Millisecond)
+}
+
+// TestLookupLyingResolver ensures one resolver of several that answers that
+// every name doesn't exist, or has no address, can't decide alone, while a
+// name that doesn't exist is settled by the two queries of the lookup. An
+// AAAA answer without records isn't checked, since most names have none, so
+// the one that lies that way can cost a name its IPv6 addresses, not its IPv4
+// ones.
+func TestLookupLyingResolver(t *testing.T) {
+	records := map[string][]string{"dual.test": {"192.0.2.100", "2001:db8::100"}}
+	for i := 0; i < 20; i++ {
+		records[fmt.Sprintf("host%d.test", i)] = []string{fmt.Sprintf("192.0.2.%d", i+1)}
+	}
+	for _, liar := range []struct {
+		name  string
+		rcode int
+	}{
+		{"nxdomain", dns.RcodeNameError},
+		{"empty noerror", dns.RcodeSuccess},
+	} {
+		t.Run(liar.name, func(t *testing.T) {
+			lying := startZoneWith(t, nil, liar.rcode, 0)
+			honest1, honest2 := startZone(t, records), startZone(t, records)
+			d := newDNSTestDialer(t, nil, honest1, func(o *Options) {
+				o.BaseResolvers = []string{lying.addr, honest1.addr, honest2.addr}
+			})
+			for name, addrs := range records {
+				data, err := d.GetDNSData(name)
+				require.NoError(t, err, name)
+				got := append(slices.Clone(data.A), data.AAAA...)
+				if liar.rcode == dns.RcodeSuccess {
+					require.Equal(t, addrs[:1], data.A, name)
+					require.Subset(t, addrs, got, name)
+					continue
+				}
+				require.ElementsMatch(t, addrs, got, name)
+			}
+		})
+	}
+	t.Run("a name that doesn't exist", func(t *testing.T) {
+		zones := []*zone{startZone(t, nil), startZone(t, nil), startZone(t, nil)}
+		d := newDNSTestDialer(t, nil, zones[0], func(o *Options) {
+			o.BaseResolvers = []string{zones[0].addr, zones[1].addr, zones[2].addr}
+		})
+		for i := 0; i < 10; i++ {
+			name := fmt.Sprintf("missing%d.test", i)
+			_, err := d.GetDNSData(name)
+			require.True(t, errkit.Is(err, ResolveHostError), "got %v", err)
+			total, asked := 0, 0
+			for _, z := range zones {
+				total += z.count(name)
+				if z.count(name) > 0 {
+					asked++
+				}
+			}
+			// A and AAAA, and one more query when both went to one resolver
+			require.LessOrEqual(t, total, 3, name)
+			require.GreaterOrEqual(t, asked, 2, name)
+		}
+	})
 }

@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/projectdiscovery/fastdialer/fastdialer/internal/testnet"
 	"github.com/projectdiscovery/fastdialer/fastdialer/utils"
 	"github.com/projectdiscovery/utils/errkit"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -224,15 +226,38 @@ func TestTLSQuirkNoALPN(t *testing.T) {
 // TestTLSQuirkZTLS ensures an address that needed the ztls fallback is dialed
 // with ztls from then on, instead of failing a crypto/tls handshake first.
 func TestTLSQuirkZTLS(t *testing.T) {
-	srv, conns := newRSAOnlyServer(t)
-	d := newFallbackTestDialer(t, nil)
-	addr := hostPort(t, srv)
-	for i, want := range []int32{2, 3, 4} {
-		conn, err := d.DialTLSWithConfig(context.Background(), "tcp", addr, ecdheOnlyConfig())
+	t.Run("the dialer's config", func(t *testing.T) {
+		srv, conns := newRSAOnlyServer(t)
+		d := newFallbackTestDialer(t, func(o *Options) { o.TLSConfig = ecdheOnlyConfig() })
+		addr := hostPort(t, srv)
+		// the first dial fails a handshake and falls back to ztls; the
+		// next ones go straight to ztls
+		for i, want := range []int32{2, 3, 4} {
+			conn, err := d.DialTLS(context.Background(), "tcp", addr)
+			require.NoError(t, err)
+			_ = conn.Close()
+			require.Eventually(t, func() bool { return conns.Load() == want }, time.Second, 10*time.Millisecond, "dial %d: %d connections", i, conns.Load())
+		}
+	})
+	t.Run("a caller's config", func(t *testing.T) {
+		srv, conns := newRSAOnlyServer(t)
+		d := newFallbackTestDialer(t, nil)
+		addr := hostPort(t, srv)
+		// remembered per address, a quirk would apply to every config:
+		// it isn't remembered for a caller's own
+		for i, want := range []int32{2, 4} {
+			conn, err := d.DialTLSWithConfig(context.Background(), "tcp", addr, ecdheOnlyConfig())
+			require.NoError(t, err)
+			_ = conn.Close()
+			require.Eventually(t, func() bool { return conns.Load() == want }, time.Second, 10*time.Millisecond, "dial %d: %d connections", i, conns.Load())
+		}
+		rsa := &tls.Config{InsecureSkipVerify: true, CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256}}
+		conn, err := d.DialTLSWithConfig(context.Background(), "tcp", addr, rsa)
 		require.NoError(t, err)
-		_ = conn.Close()
-		require.Eventually(t, func() bool { return conns.Load() == want }, time.Second, 10*time.Millisecond, "dial %d: %d connections", i, conns.Load())
-	}
+		defer func() { _ = conn.Close() }()
+		_, isTLS := conn.(*tls.Conn)
+		require.True(t, isTLS, "a config crypto/tls can use got %T", conn)
+	})
 }
 
 func TestAsASCII(t *testing.T) {
@@ -240,4 +265,88 @@ func TestAsASCII(t *testing.T) {
 		require.Equal(t, name, asAscii(name))
 	}
 	require.Equal(t, "xn--bcher-kva.example", asAscii("bücher.example"))
+}
+
+// TestDialTimeoutBurst ensures dials to an address that doesn't answer cost
+// one timeout: a burst shares the first dial, and later dials get its
+// timeout, cached, without dialing.
+func TestDialTimeoutBurst(t *testing.T) {
+	port := testnet.Blackhole(t)
+	base := startZone(t, map[string][]string{"filtered.test": {"127.0.0.1"}})
+	dialer, attempts := controlDialer(nil)
+	d := newDNSTestDialer(t, nil, base, func(o *Options) {
+		o.Dialer = dialer
+		o.DialerTimeout = time.Second
+	})
+	addr := net.JoinHostPort("filtered.test", port)
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := d.Dial(context.Background(), "tcp", addr)
+			assert.Error(t, err)
+		}()
+		time.Sleep(10 * time.Millisecond)
+	}
+	wg.Wait()
+	require.EqualValues(t, 1, attempts.Load())
+
+	start := time.Now()
+	_, err := d.Dial(context.Background(), "tcp", addr)
+	require.True(t, errkit.Is(err, utils.ErrPortFiltered), "got %v", err)
+	require.Equal(t, errkit.ErrKindNetworkTemporary, errkit.GetErrorKind(err))
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+	require.EqualValues(t, 1, attempts.Load())
+}
+
+// TestExpiredErrorBurst ensures a burst of dials after a cached dial error
+// expired makes one new first dial, not one per caller.
+func TestExpiredErrorBurst(t *testing.T) {
+	base := startZone(t, map[string][]string{"expired.test": {"127.0.0.1"}})
+	dialer, attempts := controlDialer(nil)
+	d := newDNSTestDialer(t, nil, base, func(o *Options) {
+		o.Dialer = dialer
+		o.DialErrorCacheTTL = 50 * time.Millisecond
+	})
+	addr := net.JoinHostPort("expired.test", closedPort(t))
+	for round := 0; round < 10; round++ {
+		before := attempts.Load()
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < 64; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = d.Dial(context.Background(), "tcp", addr)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		require.EqualValues(t, 1, attempts.Load()-before, "round %d", round)
+		time.Sleep(60 * time.Millisecond) // the error expires
+	}
+}
+
+// TestFlightPanicReachesCaller ensures a panic in a callback run by a dial
+// shared with other callers, such as OnBeforeDial, is raised in the caller's
+// goroutine, where it can be recovered, rather than crashing the process.
+func TestFlightPanicReachesCaller(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	base := startZone(t, map[string][]string{"panic.test": {"127.0.0.1"}})
+	d := newDNSTestDialer(t, nil, base, func(o *Options) {
+		o.OnBeforeDial = func(_, _, _ string) { panic("callback panic") }
+	})
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	for i := 0; i < 2; i++ {
+		recovered := func() (r any) {
+			defer func() { r = recover() }()
+			_, _ = d.Dial(context.Background(), "tcp", net.JoinHostPort("panic.test", port))
+			return nil
+		}()
+		require.Equal(t, "callback panic", recovered, "dial %d", i)
+	}
 }

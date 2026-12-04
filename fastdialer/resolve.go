@@ -167,7 +167,7 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 		if d.sysClient != nil {
 			client = d.sysClient
 		}
-		data, result, err := addrsResult(queryAddrs(ctx, client, name))
+		data, result, err := addrsResult(queryAddrs(ctx, client, name, nil))
 		if result == lookupNegative && d.negDnsCache != nil {
 			_ = d.negDnsCache.Set(name, struct{}{})
 		}
@@ -176,23 +176,24 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 
 	a, aaaa := resolveAddrs(ctx, d.dnsclient, name)
 	data, result, err := addrsResult(a, aaaa)
-	if result == lookupNegative && d.sysClient != nil {
-		// sources can disagree, as with split-horizon DNS: ask the ones
-		// that didn't say the name has no address
-		bySystem, byBase := d.deniedBy(a, aaaa)
-		for _, source := range []struct {
-			denied bool
-			client *retryabledns.Client
-		}{{bySystem, d.sysClient}, {byBase, d.baseClient}} {
-			if source.denied {
-				continue
-			}
-			confirmed, confirmResult, _ := addrsResult(queryAddrs(ctx, source.client, name))
-			if confirmResult == lookupFound {
-				return confirmed, lookupFound, nil
-			}
-			// no address there either, or no answer: the answer that
-			// was given stands
+	switch {
+	case result == lookupNegative:
+		if confirmed, found := d.checkNegative(ctx, name, a, aaaa); found {
+			return confirmed, lookupFound, nil
+		}
+	case result == lookupFound && a.answered() && len(a.data.A) == 0:
+		// the name has only an IPv6 address, by the word of the resolver
+		// that answered the A query: check it with another, if there is
+		// one, which costs a query only for names without an IPv4 address
+		if again := queryType(ctx, d.dnsclient, name, dns.TypeA, a.data.Resolver); again.answered() && len(again.data.A) > 0 {
+			data, _, _ = addrsResult(again, aaaa)
+		}
+	case result == lookupFound && aaaa.nxdomain():
+		// the name has an IPv4 address, so the NXDOMAIN to the AAAA query
+		// was wrong: ask another resolver for its IPv6 ones. An AAAA answer
+		// without records isn't checked, most names have none.
+		if again := queryType(ctx, d.dnsclient, name, dns.TypeAAAA, aaaa.data.Resolver); again.answered() && len(again.data.AAAA) > 0 {
+			data, _, _ = addrsResult(a, again)
 		}
 	}
 	if result == lookupNegative && d.negDnsCache != nil {
@@ -217,49 +218,37 @@ func (a addrAnswer) nxdomain() bool {
 	return a.answered() && a.data.StatusCodeRaw == dns.RcodeNameError
 }
 
-// resolver returns the resolver that answered the query.
-func (a addrAnswer) resolver() string {
-	if !a.answered() || len(a.data.Resolver) == 0 {
-		return ""
-	}
-	return a.data.Resolver[len(a.data.Resolver)-1]
-}
-
-func queryType(ctx context.Context, client *retryabledns.Client, name string, qtype uint16) addrAnswer {
-	data, err := client.QueryMultipleContext(ctx, name, []uint16{qtype})
+// queryType asks client for the records of type qtype of name, from a
+// resolver not listed in except.
+func queryType(ctx context.Context, client *retryabledns.Client, name string, qtype uint16, except []string) addrAnswer {
+	data, err := client.QueryMultipleExceptContext(ctx, name, []uint16{qtype}, except)
 	return addrAnswer{data: data, err: err}
 }
 
-// resolveAddrs asks client for the A and AAAA records of name at once. An
-// NXDOMAIN answer to one query is about the name, so it ends the other.
+// resolveAddrs asks client for the A and AAAA records of name at once. Both
+// queries run to the end, even after an NXDOMAIN: they go to two resolvers in
+// turn, so for a name that doesn't exist the answer to one confirms the other.
 func resolveAddrs(ctx context.Context, client *retryabledns.Client, name string) (a, aaaa addrAnswer) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		aaaa = queryType(ctx, client, name, dns.TypeAAAA)
-		if aaaa.nxdomain() {
-			cancel()
-		}
+		aaaa = queryType(ctx, client, name, dns.TypeAAAA, nil)
 	}()
-	a = queryType(ctx, client, name, dns.TypeA)
-	if a.nxdomain() {
-		cancel()
-	}
+	a = queryType(ctx, client, name, dns.TypeA, nil)
 	wg.Wait()
 	return a, aaaa
 }
 
-// queryAddrs asks client for the A and then the AAAA records of name. AAAA
-// isn't asked after NXDOMAIN, so a name that doesn't exist costs one query.
-func queryAddrs(ctx context.Context, client *retryabledns.Client, name string) (a, aaaa addrAnswer) {
-	a = queryType(ctx, client, name, dns.TypeA)
+// queryAddrs asks client for the A and then the AAAA records of name, from
+// resolvers not listed in except. AAAA isn't asked after NXDOMAIN, so a name
+// that doesn't exist costs one query.
+func queryAddrs(ctx context.Context, client *retryabledns.Client, name string, except []string) (a, aaaa addrAnswer) {
+	a = queryType(ctx, client, name, dns.TypeA, except)
 	if !a.answered() || a.nxdomain() {
 		return a, addrAnswer{}
 	}
-	return a, queryType(ctx, client, name, dns.TypeAAAA)
+	return a, queryType(ctx, client, name, dns.TypeAAAA, except)
 }
 
 // addrsResult merges the answers to the A and AAAA queries of a name, the
@@ -291,29 +280,65 @@ func addrsResult(a, aaaa addrAnswer) (*retryabledns.DNSData, lookupResult, error
 	return data, lookupFailed, errors.Join(a.err, aaaa.err)
 }
 
-// deniedBy reports which sources said that the name of the answers has no
-// address: with NXDOMAIN, or with neither an A nor an AAAA record.
-func (d *Dialer) deniedBy(a, aaaa addrAnswer) (system, base bool) {
-	deny := func(resolver string) {
-		if _, ok := d.systemResolvers[resolver]; ok {
-			system = true
-		} else {
-			base = true
+// checkNegative checks the answer that name has no address, given by the
+// answers a and aaaa, with resolvers that didn't give it, and returns what
+// they found instead. Sources can disagree, as with split-horizon DNS, and so
+// can the resolvers of one source, when one of them filters names or is
+// broken. The answer stands once every source and two resolvers gave it, or
+// when no other resolver answers.
+func (d *Dialer) checkNegative(ctx context.Context, name string, a, aaaa addrAnswer) (*retryabledns.DNSData, bool) {
+	deniers := deniersOf(nil, a, aaaa)
+	if d.sysClient != nil {
+		for _, source := range []struct {
+			system bool
+			client *retryabledns.Client
+		}{{true, d.sysClient}, {false, d.baseClient}} {
+			if slices.ContainsFunc(deniers, func(r string) bool { return d.isSystemResolver(r) == source.system }) {
+				continue
+			}
+			sa, saaaa := queryAddrs(ctx, source.client, name, nil)
+			if data, result, _ := addrsResult(sa, saaaa); result == lookupFound {
+				return data, true
+			}
+			deniers = deniersOf(deniers, sa, saaaa)
 		}
 	}
-	for _, answer := range []addrAnswer{a, aaaa} {
-		if answer.nxdomain() {
-			deny(answer.resolver())
+	if len(deniers) == 1 {
+		// one resolver's word: ask another, if there is one
+		ca, caaaa := queryAddrs(ctx, d.dnsclient, name, deniers)
+		if data, result, _ := addrsResult(ca, caaaa); result == lookupFound {
+			return data, true
 		}
 	}
-	if a.answered() && aaaa.answered() {
-		_, aSystem := d.systemResolvers[a.resolver()]
-		_, aaaaSystem := d.systemResolvers[aaaa.resolver()]
-		if aSystem == aaaaSystem {
-			deny(a.resolver())
+	return nil, false
+}
+
+// deniersOf adds to deniers the resolvers whose answers, a and aaaa, say
+// that the name has no IPv4 address: an answer to the A query without
+// records, or an NXDOMAIN to either query. An AAAA answer without records
+// says nothing of the kind, most names have none.
+func deniersOf(deniers []string, a, aaaa addrAnswer) []string {
+	add := func(answer addrAnswer) {
+		for _, resolver := range answer.data.Resolver {
+			if !slices.Contains(deniers, resolver) {
+				deniers = append(deniers, resolver)
+			}
 		}
 	}
-	return system, base
+	if a.answered() && len(a.data.A) == 0 {
+		add(a)
+	}
+	if aaaa.nxdomain() {
+		add(aaaa)
+	}
+	return deniers
+}
+
+// isSystemResolver reports whether resolver, as DNSData.Resolver names it,
+// is one of the system resolvers.
+func (d *Dialer) isSystemResolver(resolver string) bool {
+	_, ok := d.systemResolvers[resolver]
+	return ok
 }
 
 // mergeAAAA adds the answer to an AAAA query to the answer to an A query.
@@ -439,15 +464,15 @@ func (d *Dialer) resolve(ctx context.Context, hostname string) (*retryabledns.DN
 	if data, ok := d.cachedDNSData(hostname); ok {
 		return data, nil
 	}
-	results := d.resolutionsGroup.DoChan(hostname, func() (any, error) {
+	results := d.resolutionsGroup.DoChan(hostname, shareFlight(func() (any, error) {
 		return d.resolveAndCache(hostname)
-	})
+	}))
 	select {
 	case res := <-results:
 		if res.Err != nil {
 			return nil, res.Err
 		}
-		return res.Val.(*retryabledns.DNSData), nil
+		return flightValue(res.Val).(*retryabledns.DNSData), nil
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	}
