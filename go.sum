@@ -67,8 +67,8 @@ github.com/projectdiscovery/hmap v0.0.106 h1:I/y0GXanBFKgZ4fAQVgxvVu554/laiutLt1
 github.com/projectdiscovery/hmap v0.0.106/go.mod h1:exWCP0QApQdTD5igWWnQOi0JW0sbBKY8cptzluVwi24=
 github.com/projectdiscovery/networkpolicy v0.1.60 h1:ACIFPlLsZxf9s34wAHXTNxynPDhkkee1H/uEQeqBV3U=
 github.com/projectdiscovery/networkpolicy v0.1.60/go.mod h1:s+h+46al/1LNi1z1DCKpduDOdXJqTOVaHhq1ZkWbplM=
-github.com/projectdiscovery/retryabledns v1.0.122-0.20261204153501-8514764563d2 h1:Nb+mfXzy32x58Py21HgxVSbqQoxd9RDFrj/g6wp8r00=
-github.com/projectdiscovery/retryabledns v1.0.122-0.20261204153501-8514764563d2/go.mod h1:5NPVXevT/wS9gaF+lu+u17oQjBUaGKHQQHarDkLe/Vs=
+github.com/projectdiscovery/retryabledns v1.0.122-0.20261204162813-b1bd96c81f96 h1:6V4xJHygyu9ATYS6gu/RbTdXvPWQWQExpwMnt2OxYpk=
+github.com/projectdiscovery/retryabledns v1.0.122-0.20261204162813-b1bd96c81f96/go.mod h1:5NPVXevT/wS9gaF+lu+u17oQjBUaGKHQQHarDkLe/Vs=
 github.com/projectdiscovery/utils v0.11.17 h1:hqV2VWFQgKpZpiocxaeKSpi1P5Sxe/eWoerjnrylbuE=
 github.com/projectdiscovery/utils v0.11.17/go.mod h1:V7mzVw7HPp6VmF/rlykWsSaW4T2HPBUfn8rdFJIfssY=
 github.com/refraction-networking/utls v1.8.2 h1:j4Q1gJj0xngdeH+Ox/qND11aEfhpgoEvV+S9iJ2IdQo=
