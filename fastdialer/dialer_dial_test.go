@@ -197,17 +197,23 @@ func alpnRejectingServer(t *testing.T) (string, *atomic.Int32) {
 	return ln.Addr().String(), conns
 }
 
-// TestALPNRetryWithOptionsTLSConfig ensures the retry without ALPN also
-// applies to the config of Options.TLSConfig, which DialTLS uses.
+// TestALPNRetryWithOptionsTLSConfig ensures the protocols of Options.TLSConfig,
+// which DialTLS uses, are the caller's: a server that rejects them fails the
+// dial, rather than being retried without ALPN and remembered as such.
 func TestALPNRetryWithOptionsTLSConfig(t *testing.T) {
-	addr, _ := alpnRejectingServer(t)
-	config := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12}
+	addr, conns := alpnRejectingServer(t)
+	config := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12}
 	d := newFallbackTestDialer(t, func(o *Options) { o.TLSConfig = config })
-	conn, err := d.DialTLS(context.Background(), "tcp", addr)
-	require.NoError(t, err)
-	require.Empty(t, conn.(*tls.Conn).ConnectionState().NegotiatedProtocol)
-	_ = conn.Close()
-	require.Equal(t, []string{"http/1.1"}, config.NextProtos, "the caller's config is left alone")
+	for i := int32(1); i <= 2; i++ {
+		conn, err := d.DialTLS(context.Background(), "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		require.ErrorContains(t, err, "tls: no application protocol", "dial %d", i)
+		require.Eventually(t, func() bool { return conns.Load() == i }, time.Second, 10*time.Millisecond, "dial %d: %d connections", i, conns.Load())
+	}
+	require.Zero(t, d.tlsQuirksOf("tcp-"+addr)&quirkNoALPN, "a caller's protocols aren't dropped for the address")
+	require.Equal(t, []string{"h2"}, config.NextProtos, "the caller's config is left alone")
 }
 
 // TestTLSQuirkNoALPN ensures an address that rejected the default ALPN is

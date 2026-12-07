@@ -412,14 +412,15 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 		}
 
 		if opts.impersonateStrategy == impersonate.None {
-			// the default config's http/1.1 is the dialer's choice, which some
-			// non-HTTP services reject, while a caller's own protocols are
-			// theirs to keep
-			defaultConfig := opts.tlsconfig == DefaultTLSConfig || opts.tlsconfig == d.defaultTLSConfig()
+			// DefaultTLSConfig's http/1.1 is the dialer's choice, which some
+			// non-HTTP services reject, while a caller's own protocols,
+			// Options.TLSConfig's included, are theirs to keep
+			builtinConfig := opts.tlsconfig == DefaultTLSConfig
+			defaultConfig := builtinConfig || opts.tlsconfig == d.defaultTLSConfig()
 			// an address whose handshake needed a fallback before goes
 			// straight to it, instead of failing the same handshakes again
 			quirks := d.tlsQuirksOf(opts.key)
-			if quirks&quirkNoALPN != 0 && defaultConfig {
+			if quirks&quirkNoALPN != 0 && builtinConfig {
 				tlsconfigCopy.NextProtos = nil
 			}
 			if quirks&quirkZTLS != 0 && defaultConfig && d.ztlsAllowed(tlsconfigCopy) {
@@ -437,7 +438,7 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 			clearDeadline := d.setHandshakeDeadline(ctx, l4Conn)
 			if err := TlsConn.HandshakeContext(ctx); err != nil {
 				_ = TlsConn.Close()
-				if defaultConfig && len(tlsconfigCopy.NextProtos) > 0 && rejectedALPN(err) {
+				if builtinConfig && len(tlsconfigCopy.NextProtos) > 0 && rejectedALPN(err) {
 					retry := *opts
 					retry.tlsconfig = opts.tlsconfig.Clone()
 					retry.tlsconfig.NextProtos = nil
@@ -600,11 +601,12 @@ func (d *Dialer) handshakeImpersonated(ctx context.Context, conn net.Conn, confi
 // Only a handshake failure of a plain crypto/tls dial falls back; dial errors
 // (including proxy errors), impersonated and ztls dials do not. The fallback is
 // refused when a retry can't reach more servers: the context is done, the
-// handshake timed out, the server doesn't speak TLS, or config requires TLS
-// 1.3, which leaves no older version or cipher to retry with. It is also
-// refused when config doesn't carry over to ztls, see [carriesOverToZTLS].
+// handshake timed out, the server doesn't speak TLS, the server rejected the
+// ALPN protocols, which ztls offers too, or config requires TLS 1.3, which
+// leaves no older version or cipher to retry with. It is also refused when
+// config doesn't carry over to ztls, see [carriesOverToZTLS].
 func (d *Dialer) canFallbackToZTLS(ctx context.Context, config *tls.Config, handshakeErr error) bool {
-	if ctx.Err() != nil || errkit.Is(handshakeErr, os.ErrDeadlineExceeded) {
+	if ctx.Err() != nil || errkit.Is(handshakeErr, os.ErrDeadlineExceeded) || rejectedALPN(handshakeErr) {
 		return false
 	}
 	var recordErr tls.RecordHeaderError
