@@ -266,6 +266,30 @@ func TestTLSQuirkZTLS(t *testing.T) {
 	})
 }
 
+// TestTLSQuirkZTLSKeptOnDialError ensures a dial to an address with the ztls
+// quirk that fails to connect is not retried, and keeps the quirk: the
+// address didn't answer, which says nothing of its handshake.
+func TestTLSQuirkZTLSKeptOnDialError(t *testing.T) {
+	srv, _ := newRSAOnlyServer(t)
+	dialer, attempts := controlDialer(nil)
+	d := newFallbackTestDialer(t, func(o *Options) {
+		o.Dialer = dialer
+		o.TLSConfig = ecdheOnlyConfig()
+	})
+	addr := hostPort(t, srv)
+	conn, err := d.DialTLS(context.Background(), "tcp", addr)
+	require.NoError(t, err)
+	_ = conn.Close()
+	require.NotZero(t, d.tlsQuirksOf("tcp-"+addr)&quirkZTLS)
+
+	srv.Close()
+	before := attempts.Load()
+	_, err = d.DialTLS(context.Background(), "tcp", addr)
+	require.Error(t, err)
+	require.EqualValues(t, 1, attempts.Load()-before, "connected again")
+	require.NotZero(t, d.tlsQuirksOf("tcp-"+addr)&quirkZTLS, "the quirk was dropped")
+}
+
 func TestAsASCII(t *testing.T) {
 	for _, name := range []string{"example.com", "Example.COM", "under_score.test", "trailing.dot.", "", "127.0.0.1", "[::1]", "xn--bcher-kva.example"} {
 		require.Equal(t, name, asAscii(name))

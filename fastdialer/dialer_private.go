@@ -424,8 +424,18 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 				tlsconfigCopy.NextProtos = nil
 			}
 			if quirks&quirkZTLS != 0 && defaultConfig && d.ztlsAllowed(tlsconfigCopy) {
-				if ztlsConn, ztlsErr := d.dialZTLSFallback(ctx, l4, opts, hostPort, tlsconfigCopy); ztlsErr == nil {
-					return ztlsConn, nil
+				ztlsConfig, err := fallbackZTLSConfig(tlsconfigCopy)
+				if err != nil {
+					return nil, err
+				}
+				l4Conn, err := l4.DialContext(ctx, opts.network, hostPort)
+				if err != nil {
+					// says nothing of the handshake of the address
+					return nil, d.handleDialError(err, opts, l4)
+				}
+				ztlsConn, err := d.handshakeZTLS(ctx, l4Conn, ztlsConfig)
+				if err == nil || ctx.Err() != nil {
+					return ztlsConn, err
 				}
 				// it changed: start over with crypto/tls
 				d.tlsQuirks.Remove(opts.key)
@@ -502,8 +512,14 @@ func (d *Dialer) dialZTLS(ctx context.Context, l4 l4dialer, opts *dialOptions, h
 	if err != nil {
 		return nil, d.handleDialError(err, opts, l4)
 	}
-	ztlsConn := ztls.Client(l4Conn, config)
-	clearDeadline := d.setHandshakeDeadline(ctx, l4Conn)
+	return d.handshakeZTLS(ctx, l4Conn, config)
+}
+
+// handshakeZTLS runs a ztls client handshake over conn with config. The
+// connection is closed if the handshake fails.
+func (d *Dialer) handshakeZTLS(ctx context.Context, conn net.Conn, config *ztls.Config) (net.Conn, error) {
+	ztlsConn := ztls.Client(conn, config)
+	clearDeadline := d.setHandshakeDeadline(ctx, conn)
 	if err := ztlsConn.Handshake(); err != nil {
 		_ = ztlsConn.Close()
 		return nil, err
@@ -516,12 +532,22 @@ func (d *Dialer) dialZTLS(ctx context.Context, l4 l4dialer, opts *dialOptions, h
 // config and the cipher suites of Chrome, to reach a server that crypto/tls
 // can't talk to (old versions, legacy ciphers).
 func (d *Dialer) dialZTLSFallback(ctx context.Context, l4 l4dialer, opts *dialOptions, hostPort string, config *tls.Config) (net.Conn, error) {
+	ztlsconfigCopy, err := fallbackZTLSConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	return d.dialZTLS(ctx, l4, opts, hostPort, ztlsconfigCopy)
+}
+
+// fallbackZTLSConfig returns the ztls config of the fallback for config: its
+// settings, with the cipher suites of Chrome.
+func fallbackZTLSConfig(config *tls.Config) (*ztls.Config, error) {
 	ztlsconfigCopy, err := AsZTLSConfig(config)
 	if err != nil {
 		return nil, errkit.Wrap(err, "could not convert tls config to ztls config")
 	}
 	ztlsconfigCopy.CipherSuites = ztls.ChromeCiphers
-	return d.dialZTLS(ctx, l4, opts, hostPort, ztlsconfigCopy)
+	return ztlsconfigCopy, nil
 }
 
 // tlsQuirk is what the TLS handshake with an address needed to succeed.
