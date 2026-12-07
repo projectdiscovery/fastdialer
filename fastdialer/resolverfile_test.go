@@ -1,6 +1,7 @@
 package fastdialer
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -208,7 +209,7 @@ func TestResolveWithSearch_UsesSearchDomainsAndNdots(t *testing.T) {
 		options:       &Options{EnableFallback: false},
 	}
 
-	data, err := d.resolveWithSearch("short")
+	data, err := d.resolveWithSearch(context.Background(), "short")
 	require.NoError(t, err)
 	require.Equal(t, []string{"192.0.2.10"}, data.A)
 
@@ -218,7 +219,7 @@ func TestResolveWithSearch_UsesSearchDomainsAndNdots(t *testing.T) {
 	mock.queries = nil
 	mock.mu.Unlock()
 
-	data, err = d.resolveWithSearch("a.b")
+	data, err = d.resolveWithSearch(context.Background(), "a.b")
 	require.NoError(t, err)
 	require.Equal(t, []string{"192.0.2.20"}, data.A)
 
@@ -233,7 +234,7 @@ func TestResolveWithSearch_UsesSearchDomainsAndNdots(t *testing.T) {
 	mock.queries = nil
 	mock.mu.Unlock()
 
-	data, err = d.resolveWithSearch("foo.bar.")
+	data, err = d.resolveWithSearch(context.Background(), "foo.bar.")
 	require.NoError(t, err)
 	require.Equal(t, []string{"192.0.2.30"}, data.A)
 

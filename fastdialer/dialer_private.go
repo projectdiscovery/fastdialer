@@ -18,7 +18,6 @@ import (
 
 	"github.com/projectdiscovery/fastdialer/fastdialer/ja3/impersonate"
 	"github.com/projectdiscovery/fastdialer/fastdialer/utils"
-	retryabledns "github.com/projectdiscovery/retryabledns"
 	cryptoutil "github.com/projectdiscovery/utils/crypto"
 	"github.com/projectdiscovery/utils/errkit"
 	iputil "github.com/projectdiscovery/utils/ip"
@@ -116,15 +115,17 @@ type dialOptions struct {
 	port     string
 	hostname string
 	fixedIP  string
+	// key is connHash, computed once by parseAddress
+	key string
 }
 
 // connHash returns a hash of the connection. The pinned ip is part of it, so
 // dials of one address pinned to different ips never share a cached dialer.
 func (d *dialOptions) connHash() string {
 	if d.fixedIP != "" {
-		return fmt.Sprintf("%s-%s-%s", d.network, d.address, d.fixedIP)
+		return d.network + "-" + d.address + "-" + d.fixedIP
 	}
-	return fmt.Sprintf("%s-%s", d.network, d.address)
+	return d.network + "-" + d.address
 }
 
 // parseAddress splits the address into hostname and port and picks the ip the
@@ -161,6 +162,7 @@ func (d *dialOptions) parseAddress(ctx context.Context) error {
 	d.hostname = asAscii(hostname)
 	d.port = port
 	d.fixedIP = fixedIP
+	d.key = d.connHash()
 	return nil
 }
 
@@ -195,102 +197,32 @@ func (d *Dialer) dial(ctx context.Context, opts *dialOptions) (conn net.Conn, er
 	if err := opts.parseAddress(ctx); err != nil {
 		return nil, err
 	}
-	hostname, port := opts.hostname, opts.port
-
-	var IPS []string
-	// check if this is present in cache
-	dw, err := d.dialCache.GetIFPresent(opts.connHash())
-	if err == nil && dw != nil {
-		// OnValidateTarget may reject a target it allowed when it was cached
-		for _, ip := range dw.IPs() {
-			if !d.isValidTarget(hostname, ip.String(), port) {
-				// the uncached path filters the ips again and reports the invalid ones
-				dw = nil
-				break
-			}
-		}
-	}
-	if err != nil || dw == nil {
-		// hostname rules are regexes, which networkpolicy only applies to
-		// hostnames, never to the resolved ips
-		if hostname != "" && !iputil.IsIP(hostname) && !d.networkpolicy.Validate(hostname) {
-			if d.options.OnInvalidTarget != nil {
-				d.options.OnInvalidTarget(hostname, "", port)
-			}
-			return nil, NoAddressAllowedError
-		}
-
-		// use fixed ip as first
-		if opts.fixedIP != "" {
-			IPS = append(IPS, opts.fixedIP)
-		} else {
-			cacheData, err, _ := d.resolutionsGroup.Do(hostname, func() (interface{}, error) {
-				return d.GetDNSData(hostname)
-			})
-			if cacheData == nil {
-				return nil, ResolveHostError
-			}
-			data := cacheData.(*retryabledns.DNSData)
-			if err != nil || len(data.A)+len(data.AAAA) == 0 {
-				return nil, NoAddressFoundError
-			}
-			IPS = append(IPS, data.A...)
-			IPS = append(IPS, data.AAAA...)
-		}
-
-		filteredIPs := []string{}
-
-		// filter valid/invalid ips
-		for _, ip := range IPS {
-			if !d.isValidTarget(hostname, ip, port) {
-				if d.options.OnInvalidTarget != nil {
-					d.options.OnInvalidTarget(hostname, ip, port)
-				}
-				continue
-			}
-			if d.options.OnBeforeDial != nil {
-				d.options.OnBeforeDial(hostname, ip, port)
-			}
-			// add it as allowed/filter ip
-			filteredIPs = append(filteredIPs, ip)
-		}
-
-		if len(filteredIPs) == 0 {
-			return nil, NoAddressAllowedError
-		}
-
-		// update allowed ips
-		IPS = filteredIPs
-		opts.ips = IPS
-	}
+	hostname := opts.hostname
 
 	var finalDialer l4dialer = d.dialer
 	if d.proxyDialer != nil {
 		finalDialer = &proxyL4Dialer{dialer: *d.proxyDialer, timeout: d.options.DialerTimeout}
 	}
 
-	if dw == nil && hostname != "" && len(IPS) > 0 && d.proxyDialer == nil {
-		// only cache it if below conditions are met
-		// 1. it is already not present
-		// 2. it is a domain and not ip
-		// 3. it has at least 1 valid ip
-		// 4. proxy dialer is not set
-		dw, err = utils.NewDialWrap(d.dialer, IPS, opts.network, opts.address, opts.port)
+	if hostname != "" && d.proxyDialer == nil {
+		// a host dialed directly goes through the DialWrap of its address,
+		// which keeps its allowed ips and the result of its first dial
+		dw, err := d.dialWrap(ctx, opts)
 		if err != nil {
-			return nil, errkit.Wrap(err, "could not create dialwrap")
+			return nil, err
 		}
-		dw.SetExpireConnAfter(d.options.ConnectionCacheExpiry)
-		if err = d.dialCache.Set(opts.connHash(), dw); err != nil {
-			return nil, errkit.Wrap(err, "could not set dialwrap")
-		}
-	}
-	if dw != nil {
 		finalDialer = dw
 		// when using dw ip , network , port etc are preset
 		// so get any one of them to avoid breaking further logic
 		ip, port := dw.Address()
 		opts.ips = []string{ip}
 		opts.port = port
+	} else {
+		ips, err := d.allowedIPs(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		opts.ips = ips
 	}
 
 	conn, err = d.dialIPS(ctx, finalDialer, opts)
@@ -306,11 +238,15 @@ func (d *Dialer) dial(ctx context.Context, opts *dialOptions) (conn net.Conn, er
 	if err != nil {
 		return
 	}
+	if _, wrapped := finalDialer.(*utils.DialWrap); !wrapped && d.dialTimeoutErrors != nil {
+		// a DialWrap reports its own dials, see recordDialAttempt
+		d.dialTimeoutErrors.Remove(opts.key)
+	}
 	ip, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-	if d.options.WithDialerHistory && d.dialerHistory != nil {
-		setErr := d.dialerHistory.Set(hostname, []byte(ip))
-		if setErr != nil {
-			return nil, setErr
+	if d.dialerHistory != nil {
+		// most dials of a host reach the ip of the one before
+		if prev, getErr := d.dialerHistory.GetIFPresent(hostname); getErr != nil || prev != ip {
+			_ = d.dialerHistory.Set(hostname, ip)
 		}
 	}
 	if d.options.OnDialCallback != nil {
@@ -333,6 +269,132 @@ func (d *Dialer) dial(ctx context.Context, opts *dialOptions) (conn net.Conn, er
 	return
 }
 
+// dialWrap returns the DialWrap of the address of opts, cached or new.
+// Concurrent dials of an address that isn't cached share one new DialWrap, so
+// they all wait on its first connection instead of each dialing on its own:
+// a burst of dials to a host that doesn't answer costs one timeout, not one
+// per dial.
+func (d *Dialer) dialWrap(ctx context.Context, opts *dialOptions) (*utils.DialWrap, error) {
+	if dw, ok := d.cachedDialWrap(opts); ok {
+		return dw, nil
+	}
+	flight := *opts
+	results := d.wrapGroup.DoChan(opts.key, shareFlight(func() (any, error) {
+		// shared by every dial in the flight, so not cancelled with the
+		// dial that started it
+		return d.newDialWrap(context.WithoutCancel(ctx), &flight)
+	}))
+	select {
+	case res := <-results:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return flightValue(res.Val).(*utils.DialWrap), nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// cachedDialWrap returns the cached DialWrap of the address of opts, if it is
+// still usable.
+func (d *Dialer) cachedDialWrap(opts *dialOptions) (*utils.DialWrap, bool) {
+	dw, err := d.dialCache.GetIFPresent(opts.key)
+	if err != nil || dw == nil {
+		return nil, false
+	}
+	if dw.Expired() {
+		// the error of its first dial expired: resolve and dial anew. The
+		// flight that does replaces it in the cache; removing it here could
+		// remove the wrap another flight just cached instead.
+		return nil, false
+	}
+	// OnValidateTarget may reject a target it allowed when it was cached;
+	// the uncached path filters the ips again and reports the invalid ones
+	for ip := range dw.AllIPs() {
+		if !d.isValidTarget(opts.hostname, ip, opts.port) {
+			return nil, false
+		}
+	}
+	return dw, true
+}
+
+// newDialWrap resolves the address of opts and caches a DialWrap for the ips
+// it is allowed to dial.
+func (d *Dialer) newDialWrap(ctx context.Context, opts *dialOptions) (*utils.DialWrap, error) {
+	// a flight that ended just before this one started may have cached it
+	if dw, ok := d.cachedDialWrap(opts); ok {
+		return dw, nil
+	}
+	ips, err := d.allowedIPs(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	dw, err := utils.NewDialWrap(d.dialer, ips, opts.network, opts.address, opts.port)
+	if err != nil {
+		return nil, errkit.Wrap(err, "could not create dialwrap")
+	}
+	dw.SetExpireConnAfter(d.options.ConnectionCacheExpiry)
+	dw.SetErrorCacheTTL(d.dialErrorTTL)
+	if d.dialTimeoutErrors != nil {
+		key := opts.key
+		dw.SetAttemptHook(func(err error) { d.recordDialAttempt(key, err) })
+	}
+	if err := d.dialCache.Set(opts.key, dw); err != nil {
+		return nil, errkit.Wrap(err, "could not set dialwrap")
+	}
+	return dw, nil
+}
+
+// allowedIPs returns the ips the address of opts may be dialed at: the ip it
+// is pinned to or the ips its host resolves to, less those the network policy,
+// the port lists and OnValidateTarget reject, which are reported to
+// OnInvalidTarget.
+func (d *Dialer) allowedIPs(ctx context.Context, opts *dialOptions) ([]string, error) {
+	hostname, port := opts.hostname, opts.port
+	// hostname rules are regexes, which networkpolicy only applies to
+	// hostnames, never to the resolved ips
+	if hostname != "" && !iputil.IsIP(hostname) && !d.networkpolicy.Validate(hostname) {
+		if d.options.OnInvalidTarget != nil {
+			d.options.OnInvalidTarget(hostname, "", port)
+		}
+		return nil, NoAddressAllowedError
+	}
+
+	var ips []string
+	if opts.fixedIP != "" {
+		ips = []string{opts.fixedIP}
+	} else {
+		data, err := d.resolve(ctx, hostname)
+		if err != nil {
+			return nil, err
+		}
+		if len(data.A)+len(data.AAAA) == 0 {
+			return nil, NoAddressFoundError
+		}
+		ips = make([]string, 0, len(data.A)+len(data.AAAA))
+		ips = append(ips, data.A...)
+		ips = append(ips, data.AAAA...)
+	}
+
+	filteredIPs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if !d.isValidTarget(hostname, ip, port) {
+			if d.options.OnInvalidTarget != nil {
+				d.options.OnInvalidTarget(hostname, ip, port)
+			}
+			continue
+		}
+		if d.options.OnBeforeDial != nil {
+			d.options.OnBeforeDial(hostname, ip, port)
+		}
+		filteredIPs = append(filteredIPs, ip)
+	}
+	if len(filteredIPs) == 0 {
+		return nil, NoAddressAllowedError
+	}
+	return filteredIPs, nil
+}
+
 func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (conn net.Conn, err error) {
 	hostPort := net.JoinHostPort(opts.ips[0], opts.port)
 
@@ -350,31 +412,61 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 		}
 
 		if opts.impersonateStrategy == impersonate.None {
+			// DefaultTLSConfig's http/1.1 is the dialer's choice, which some
+			// non-HTTP services reject, while a caller's own protocols,
+			// Options.TLSConfig's included, are theirs to keep
+			builtinConfig := opts.tlsconfig == DefaultTLSConfig
+			defaultConfig := builtinConfig || opts.tlsconfig == d.defaultTLSConfig()
+			// an address whose handshake needed a fallback before goes
+			// straight to it, instead of failing the same handshakes again
+			quirks := d.tlsQuirksOf(opts.key)
+			if quirks&quirkNoALPN != 0 && builtinConfig {
+				tlsconfigCopy.NextProtos = nil
+			}
+			if quirks&quirkZTLS != 0 && defaultConfig && d.ztlsAllowed(tlsconfigCopy) {
+				ztlsConfig, err := fallbackZTLSConfig(tlsconfigCopy)
+				if err != nil {
+					return nil, err
+				}
+				l4Conn, err := l4.DialContext(ctx, opts.network, hostPort)
+				if err != nil {
+					// says nothing of the handshake of the address
+					return nil, d.handleDialError(err, opts, l4)
+				}
+				ztlsConn, err := d.handshakeZTLS(ctx, l4Conn, ztlsConfig)
+				if err == nil || ctx.Err() != nil {
+					return ztlsConn, err
+				}
+				// it changed: start over with crypto/tls
+				d.tlsQuirks.Remove(opts.key)
+			}
 			l4Conn, err := l4.DialContext(ctx, opts.network, hostPort)
 			if err != nil {
-				return nil, d.handleDialError(err, opts)
+				return nil, d.handleDialError(err, opts, l4)
 			}
 			TlsConn := tls.Client(l4Conn, tlsconfigCopy)
 			clearDeadline := d.setHandshakeDeadline(ctx, l4Conn)
 			if err := TlsConn.HandshakeContext(ctx); err != nil {
 				_ = TlsConn.Close()
-				// some non-HTTP services reject the http/1.1 of DefaultTLSConfig,
-				// while a caller's own protocols are theirs to keep
-				if opts.tlsconfig == DefaultTLSConfig && rejectedALPN(err) {
+				if builtinConfig && len(tlsconfigCopy.NextProtos) > 0 && rejectedALPN(err) {
 					retry := *opts
-					retry.tlsconfig = DefaultTLSConfig.Clone()
+					retry.tlsconfig = opts.tlsconfig.Clone()
 					retry.tlsconfig.NextProtos = nil
-					return d.dialIPS(ctx, l4, &retry)
+					conn, err := d.dialIPS(ctx, l4, &retry)
+					if err == nil {
+						d.addTLSQuirk(opts.key, quirkNoALPN)
+					}
+					return conn, err
 				}
 				if d.canFallbackToZTLS(ctx, tlsconfigCopy, err) {
-					ztlsconfigCopy, convErr := AsZTLSConfig(tlsconfigCopy)
-					if convErr != nil {
-						return nil, errkit.Wrap(convErr, "could not convert tls config to ztls config")
-					}
-					ztlsconfigCopy.CipherSuites = ztls.ChromeCiphers
-					ztlsConn, ztlsErr := d.dialZTLS(ctx, l4, opts, hostPort, ztlsconfigCopy)
+					ztlsConn, ztlsErr := d.dialZTLSFallback(ctx, l4, opts, hostPort, tlsconfigCopy)
 					if ztlsErr != nil {
 						return nil, errkit.Join(errkit.Wrap(err, "could not tls handshake"), errkit.Wrap(ztlsErr, "ztls fallback failed"))
+					}
+					if defaultConfig {
+						// remembered per address, so only for the dialer's
+						// own config: another config may not need it
+						d.addTLSQuirk(opts.key, quirkZTLS)
 					}
 					return ztlsConn, nil
 				}
@@ -385,7 +477,7 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 		} else {
 			nativeConn, err := l4.DialContext(ctx, opts.network, hostPort)
 			if err != nil {
-				return nil, d.handleDialError(err, opts)
+				return nil, d.handleDialError(err, opts, l4)
 			}
 			uTLSConn, err := d.handshakeImpersonated(ctx, nativeConn, tlsconfigCopy, opts)
 			if err != nil {
@@ -408,7 +500,7 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 		return d.dialZTLS(ctx, l4, opts, hostPort, ztlsconfigCopy)
 	} else {
 		conn, err = l4.DialContext(ctx, opts.network, hostPort)
-		err = d.handleDialError(err, opts)
+		err = d.handleDialError(err, opts, l4)
 	}
 	return
 }
@@ -418,16 +510,76 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 func (d *Dialer) dialZTLS(ctx context.Context, l4 l4dialer, opts *dialOptions, hostPort string, config *ztls.Config) (net.Conn, error) {
 	l4Conn, err := l4.DialContext(ctx, opts.network, hostPort)
 	if err != nil {
-		return nil, d.handleDialError(err, opts)
+		return nil, d.handleDialError(err, opts, l4)
 	}
-	ztlsConn := ztls.Client(l4Conn, config)
-	clearDeadline := d.setHandshakeDeadline(ctx, l4Conn)
+	return d.handshakeZTLS(ctx, l4Conn, config)
+}
+
+// handshakeZTLS runs a ztls client handshake over conn with config. The
+// connection is closed if the handshake fails.
+func (d *Dialer) handshakeZTLS(ctx context.Context, conn net.Conn, config *ztls.Config) (net.Conn, error) {
+	ztlsConn := ztls.Client(conn, config)
+	clearDeadline := d.setHandshakeDeadline(ctx, conn)
 	if err := ztlsConn.Handshake(); err != nil {
 		_ = ztlsConn.Close()
 		return nil, err
 	}
 	clearDeadline()
 	return ztlsConn, nil
+}
+
+// dialZTLSFallback dials hostPort through l4 and runs a ztls handshake with
+// config and the cipher suites of Chrome, to reach a server that crypto/tls
+// can't talk to (old versions, legacy ciphers).
+func (d *Dialer) dialZTLSFallback(ctx context.Context, l4 l4dialer, opts *dialOptions, hostPort string, config *tls.Config) (net.Conn, error) {
+	ztlsconfigCopy, err := fallbackZTLSConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	return d.dialZTLS(ctx, l4, opts, hostPort, ztlsconfigCopy)
+}
+
+// fallbackZTLSConfig returns the ztls config of the fallback for config: its
+// settings, with the cipher suites of Chrome.
+func fallbackZTLSConfig(config *tls.Config) (*ztls.Config, error) {
+	ztlsconfigCopy, err := AsZTLSConfig(config)
+	if err != nil {
+		return nil, errkit.Wrap(err, "could not convert tls config to ztls config")
+	}
+	ztlsconfigCopy.CipherSuites = ztls.ChromeCiphers
+	return ztlsconfigCopy, nil
+}
+
+// tlsQuirk is what the TLS handshake with an address needed to succeed.
+type tlsQuirk uint8
+
+const (
+	// quirkNoALPN means the server rejected the ALPN protocols of the
+	// default config.
+	quirkNoALPN tlsQuirk = 1 << iota
+	// quirkZTLS means crypto/tls could not complete the handshake and ztls
+	// could.
+	quirkZTLS
+)
+
+// tlsQuirksOf returns the quirks recorded for the address with the given key.
+func (d *Dialer) tlsQuirksOf(key string) tlsQuirk {
+	if d.tlsQuirks == nil {
+		return 0
+	}
+	quirks, err := d.tlsQuirks.GetIFPresent(key)
+	if err != nil {
+		return 0
+	}
+	return quirks
+}
+
+// addTLSQuirk records that the address with the given key needed quirk.
+func (d *Dialer) addTLSQuirk(key string, quirk tlsQuirk) {
+	if d.tlsQuirks == nil {
+		return
+	}
+	_ = d.tlsQuirks.Set(key, d.tlsQuirksOf(key)|quirk)
 }
 
 // handshakeImpersonated runs a utls client handshake over conn with config and
@@ -475,21 +627,29 @@ func (d *Dialer) handshakeImpersonated(ctx context.Context, conn net.Conn, confi
 // Only a handshake failure of a plain crypto/tls dial falls back; dial errors
 // (including proxy errors), impersonated and ztls dials do not. The fallback is
 // refused when a retry can't reach more servers: the context is done, the
-// handshake timed out, the server doesn't speak TLS, or config requires TLS
-// 1.3, which leaves no older version or cipher to retry with. It is also
-// refused when config doesn't carry over to ztls, see [carriesOverToZTLS].
+// handshake timed out, the server doesn't speak TLS, the server rejected the
+// ALPN protocols, which ztls offers too, or config requires TLS 1.3, which
+// leaves no older version or cipher to retry with. It is also refused when
+// config doesn't carry over to ztls, see [carriesOverToZTLS].
 func (d *Dialer) canFallbackToZTLS(ctx context.Context, config *tls.Config, handshakeErr error) bool {
-	if d.options.DisableZtlsFallback || disableZTLSFallback {
-		return false
-	}
-	if ctx.Err() != nil || errkit.Is(handshakeErr, os.ErrDeadlineExceeded) {
+	if ctx.Err() != nil || errkit.Is(handshakeErr, os.ErrDeadlineExceeded) || rejectedALPN(handshakeErr) {
 		return false
 	}
 	var recordErr tls.RecordHeaderError
-	if errkit.As(handshakeErr, &recordErr) || config.MinVersion >= tls.VersionTLS13 {
+	if errkit.As(handshakeErr, &recordErr) {
 		return false
 	}
-	return carriesOverToZTLS(config)
+	return d.ztlsAllowed(config)
+}
+
+// ztlsAllowed reports whether a dial with config may use ztls instead of
+// crypto/tls: the fallback is enabled, config allows a version older than TLS
+// 1.3, and it carries over to ztls.
+func (d *Dialer) ztlsAllowed(config *tls.Config) bool {
+	if d.options.DisableZtlsFallback || disableZTLSFallback {
+		return false
+	}
+	return config.MinVersion < tls.VersionTLS13 && carriesOverToZTLS(config)
 }
 
 // rejectedALPN reports whether the server ended the handshake with a
@@ -602,38 +762,56 @@ func setALPN(conn *utls.UConn, protos []string) error {
 	return nil
 }
 
-// handleDialError is a helper function to handle dial errors
-// it also adds address attribute to the error
-func (d *Dialer) handleDialError(err error, opts *dialOptions) error {
+// handleDialError adds the address to the error of a dial through l4 and
+// marks a timeout as temporary, or as permanent once the address has timed
+// out more than MaxTemporaryErrors times in a row, see recordDialAttempt.
+func (d *Dialer) handleDialError(err error, opts *dialOptions, l4 l4dialer) error {
 	if err == nil {
 		return nil
 	}
 	errx := errkit.FromError(err)
 	errx = errx.SetAttr(slog.Any("address", opts.logAddress())) //nolint (ref https://github.com/projectdiscovery/utils/issues/657)
 
+	if !utils.IsTimeout(err) || errx.Kind() == errkit.ErrKindNetworkPermanent {
+		return errx
+	}
 	if errx.Kind() == errkit.ErrKindUnknown {
-		if errx.Cause() != nil && strings.Contains(errx.Cause().Error(), "i/o timeout") {
-			// mark timeout errors as temporary
-			errx = errx.SetKind(errkit.ErrKindNetworkTemporary)
-
-			if d.dialTimeoutErrors != nil {
-				count, err := d.dialTimeoutErrors.GetIFPresent(opts.connHash())
-				if err != nil {
-					count = &atomic.Uint32{}
-					count.Store(1)
-				} else {
-					count.Add(1)
-				}
-				_ = d.dialTimeoutErrors.Set(opts.connHash(), count)
-
-				// update them to permanent if they happened multiple times within 30s
-				if count.Load() > uint32(d.options.MaxTemporaryErrors) {
-					errx = errx.ResetKind().SetKind(errkit.ErrKindNetworkPermanent)
-				}
-			}
-		}
+		// mark timeout errors as temporary
+		errx = errx.SetKind(errkit.ErrKindNetworkTemporary)
+	}
+	if d.dialTimeoutErrors == nil {
+		return errx
+	}
+	if _, wrapped := l4.(*utils.DialWrap); !wrapped {
+		// a DialWrap reports the dials it makes itself, and returns the
+		// error of its first dial to later dials without dialing
+		d.recordDialAttempt(opts.key, err)
+	}
+	if count, getErr := d.dialTimeoutErrors.GetIFPresent(opts.key); getErr == nil && count.Load() > uint32(d.options.MaxTemporaryErrors) {
+		// timed out too many times in a row, each within
+		// MaxTemporaryToPermanentDuration of the last
+		errx = errx.ResetKind().SetKind(errkit.ErrKindNetworkPermanent)
 	}
 	return errx
+}
+
+// recordDialAttempt counts the dial timeouts of the address with the given
+// key. A successful dial resets the count. It is called only for dials that
+// were made, so an error returned from a cache is not counted again.
+func (d *Dialer) recordDialAttempt(key string, err error) {
+	switch {
+	case err == nil:
+		d.dialTimeoutErrors.Remove(key)
+	case errkit.Is(err, utils.ErrInflightCancel):
+		// the caller gave up: says nothing about the address
+	case utils.IsTimeout(err):
+		count, getErr := d.dialTimeoutErrors.GetIFPresent(key)
+		if getErr != nil {
+			count = &atomic.Uint32{}
+		}
+		count.Add(1)
+		_ = d.dialTimeoutErrors.Set(key, count)
+	}
 }
 
 // setHandshakeDeadline bounds a TLS handshake by setting an absolute deadline on
@@ -676,4 +854,31 @@ func (d *Dialer) validatePort(port int) bool {
 		return false
 	}
 	return true
+}
+
+// flightPanic carries a panic out of the function of a shared flight.
+// singleflight's DoChan runs the function in a goroutine of its own and
+// re-raises a panic there, where no caller can recover it.
+type flightPanic struct{ value any }
+
+// shareFlight wraps fn, the function of a shared flight, so that a panic in
+// it, of a callback for example, is handed to every caller of the flight.
+func shareFlight(fn func() (any, error)) func() (any, error) {
+	return func() (v any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				v, err = flightPanic{value: r}, nil
+			}
+		}()
+		return fn()
+	}
+}
+
+// flightValue returns the value of a shared flight, re-raising in the
+// caller's goroutine a panic of its function.
+func flightValue(v any) any {
+	if p, ok := v.(flightPanic); ok {
+		panic(p.value)
+	}
+	return v
 }

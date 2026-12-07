@@ -34,6 +34,10 @@ var DefaultTLSConfig = &tls.Config{
 	// not h2: http.Transport with a custom DialTLSContext speaks HTTP/1.1
 	// unless ForceAttemptHTTP2 is set
 	NextProtos: []string{"http/1.1"},
+	// resume sessions, so a new connection to a host it has dialed before
+	// costs an abbreviated handshake: a round trip and the server's
+	// signature saved. Clones of the config share the cache.
+	ClientSessionCache: tls.NewLRUClientSessionCache(DefaultTLSSessionCacheSize),
 }
 
 // DefaultZTLSConfig is a default ZTLS configuration that is used by the
