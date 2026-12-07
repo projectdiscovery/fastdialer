@@ -39,15 +39,22 @@ func startZone(t *testing.T, records map[string][]string) *zone {
 func startZoneWith(t *testing.T, records map[string][]string, rcode int, delay time.Duration) *zone {
 	t.Helper()
 	z := &zone{records: records, rcode: rcode, delay: delay, queries: map[string]int{}}
+	z.addr = serveDNS(t, dns.HandlerFunc(z.handle))
+	return z
+}
+
+// serveDNS starts a DNS server answering with handler and returns its
+// address.
+func serveDNS(t *testing.T, handler dns.Handler) string {
+	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	z.addr = pc.LocalAddr().String()
 	ready := make(chan struct{})
-	server := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(z.handle), NotifyStartedFunc: func() { close(ready) }}
+	server := &dns.Server{PacketConn: pc, Handler: handler, NotifyStartedFunc: func() { close(ready) }}
 	go func() { _ = server.ActivateAndServe() }()
 	<-ready
 	t.Cleanup(func() { _ = server.Shutdown() })
-	return z
+	return pc.LocalAddr().String()
 }
 
 func (z *zone) handle(w dns.ResponseWriter, r *dns.Msg) {
@@ -137,6 +144,11 @@ func TestLookupNXDomainCost(t *testing.T) {
 		require.LessOrEqual(t, system.count("missing.test")+base.count("missing.test"), 3)
 		require.GreaterOrEqual(t, system.count("missing.test"), 1)
 		require.GreaterOrEqual(t, base.count("missing.test"), 1)
+
+		asked := system.total.Load() + base.total.Load()
+		_, err = d.GetDNSData("missing.test")
+		require.True(t, errkit.Is(err, ResolveHostError))
+		require.Equal(t, asked, system.total.Load()+base.total.Load(), "answered from the negative cache")
 	})
 }
 
@@ -190,6 +202,43 @@ func TestLookupSearchDomains(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"10.96.0.20"}, data.A)
 	require.Zero(t, base.total.Load()-int32(base.count("api.example.com")))
+}
+
+// TestLookupUnconfirmedNegativeNotCached ensures a name one source says
+// doesn't exist isn't cached as such while the other source gives no
+// definitive answer: it may know the name, as with split-horizon DNS.
+func TestLookupUnconfirmedNegativeNotCached(t *testing.T) {
+	system, base := startZoneWith(t, nil, dns.RcodeServerFailure, 0), startZone(t, nil)
+	d := newDNSTestDialer(t, system, base, nil)
+	_, err := d.GetDNSData("app.corp.internal")
+	require.True(t, errkit.Is(err, ResolveHostError), "got %v", err)
+
+	asked := system.total.Load()
+	_, err = d.GetDNSData("app.corp.internal")
+	require.True(t, errkit.Is(err, ResolveHostError), "got %v", err)
+	require.Greater(t, system.total.Load(), asked, "answered from the negative cache")
+}
+
+// TestLookupIPv6OnlyStatus ensures a name with only an IPv6 address has the
+// status of its AAAA answer, though the A query got NXDOMAIN.
+func TestLookupIPv6OnlyStatus(t *testing.T) {
+	addr := serveDNS(t, dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		msg := new(dns.Msg)
+		msg.SetReply(r)
+		q := r.Question[0]
+		if q.Qtype == dns.TypeAAAA {
+			msg.Answer = append(msg.Answer, &dns.AAAA{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::1")})
+		} else {
+			msg.Rcode = dns.RcodeNameError
+		}
+		_ = w.WriteMsg(msg)
+	}))
+	d := newDNSTestDialer(t, nil, &zone{addr: addr}, nil)
+	data, err := d.GetDNSData("v6only.test")
+	require.NoError(t, err)
+	require.Equal(t, []string{"2001:db8::1"}, data.AAAA)
+	require.Equal(t, dns.RcodeToString[dns.RcodeSuccess], data.StatusCode)
+	require.Equal(t, dns.RcodeSuccess, data.StatusCodeRaw)
 }
 
 // TestLookupFailureIsTemporary ensures resolvers that give no definitive

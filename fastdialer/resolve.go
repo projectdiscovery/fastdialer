@@ -176,11 +176,16 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 
 	a, aaaa := resolveAddrs(ctx, d.dnsclient, name)
 	data, result, err := addrsResult(a, aaaa)
+	cacheNegative := true
 	switch {
 	case result == lookupNegative:
-		if confirmed, found := d.checkNegative(ctx, name, a, aaaa); found {
-			return confirmed, lookupFound, nil
+		found, check := d.checkNegative(ctx, name, a, aaaa)
+		if check == lookupFound {
+			return found, lookupFound, nil
 		}
+		// a resolver that may know the name didn't answer: the name may
+		// exist, so it isn't cached as missing
+		cacheNegative = check == lookupNegative
 	case result == lookupFound && a.answered() && len(a.data.A) == 0:
 		// the name has only an IPv6 address, by the word of the resolver
 		// that answered the A query: check it with another, if there is
@@ -196,7 +201,7 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 			data, _, _ = addrsResult(a, again)
 		}
 	}
-	if result == lookupNegative && d.negDnsCache != nil {
+	if result == lookupNegative && cacheNegative && d.negDnsCache != nil {
 		_ = d.negDnsCache.Set(name, struct{}{})
 	}
 	return data, result, err
@@ -268,6 +273,11 @@ func addrsResult(a, aaaa addrAnswer) (*retryabledns.DNSData, lookupResult, error
 	}
 	switch {
 	case len(data.A)+len(data.AAAA) > 0:
+		if len(data.A) == 0 && aaaa.answered() {
+			// the addresses are the AAAA answer's, which an NXDOMAIN to
+			// the A query can't stand for
+			data.StatusCode, data.StatusCodeRaw = aaaa.data.StatusCode, aaaa.data.StatusCodeRaw
+		}
 		return data, lookupFound, nil
 	case a.nxdomain():
 		return data, lookupNegative, nil
@@ -281,12 +291,27 @@ func addrsResult(a, aaaa addrAnswer) (*retryabledns.DNSData, lookupResult, error
 }
 
 // checkNegative checks the answer that name has no address, given by the
-// answers a and aaaa, with resolvers that didn't give it, and returns what
-// they found instead. Sources can disagree, as with split-horizon DNS, and so
-// can the resolvers of one source, when one of them filters names or is
-// broken. The answer stands once every source and two resolvers gave it, or
-// when no other resolver answers.
-func (d *Dialer) checkNegative(ctx context.Context, name string, a, aaaa addrAnswer) (*retryabledns.DNSData, bool) {
+// answers a and aaaa, with resolvers that didn't give it. Sources can
+// disagree, as with split-horizon DNS, and so can the resolvers of one source,
+// when one of them filters names or is broken. The answer stands once every
+// source and two resolvers gave it, or when no other resolver answers.
+//
+// It returns lookupFound and what the other resolvers found, lookupNegative
+// when the answer is confirmed or there is no other resolver to ask, and
+// lookupFailed when a resolver it asked gave no definitive answer: the answer
+// then stands, but isn't confirmed.
+func (d *Dialer) checkNegative(ctx context.Context, name string, a, aaaa addrAnswer) (*retryabledns.DNSData, lookupResult) {
+	outcome := lookupNegative
+	check := func(ca, caaaa addrAnswer) *retryabledns.DNSData {
+		data, result, _ := addrsResult(ca, caaaa)
+		if result == lookupFound {
+			return data
+		}
+		if unanswered(ca) || unanswered(caaaa) {
+			outcome = lookupFailed
+		}
+		return nil
+	}
 	deniers := deniersOf(nil, a, aaaa)
 	if d.sysClient != nil {
 		for _, source := range []struct {
@@ -297,8 +322,8 @@ func (d *Dialer) checkNegative(ctx context.Context, name string, a, aaaa addrAns
 				continue
 			}
 			sa, saaaa := queryAddrs(ctx, source.client, name, nil)
-			if data, result, _ := addrsResult(sa, saaaa); result == lookupFound {
-				return data, true
+			if data := check(sa, saaaa); data != nil {
+				return data, lookupFound
 			}
 			deniers = deniersOf(deniers, sa, saaaa)
 		}
@@ -306,11 +331,18 @@ func (d *Dialer) checkNegative(ctx context.Context, name string, a, aaaa addrAns
 	if len(deniers) == 1 {
 		// one resolver's word: ask another, if there is one
 		ca, caaaa := queryAddrs(ctx, d.dnsclient, name, deniers)
-		if data, result, _ := addrsResult(ca, caaaa); result == lookupFound {
-			return data, true
+		if data := check(ca, caaaa); data != nil {
+			return data, lookupFound
 		}
 	}
-	return nil, false
+	return nil, outcome
+}
+
+// unanswered reports whether a query was asked of a resolver and got no
+// definitive answer. A query that wasn't asked has neither data nor error.
+func unanswered(answer addrAnswer) bool {
+	asked := answer.data != nil || (answer.err != nil && !errors.Is(answer.err, retryabledns.ErrNoResolverLeft))
+	return asked && !answer.answered()
 }
 
 // deniersOf adds to deniers the resolvers whose answers, a and aaaa, say
