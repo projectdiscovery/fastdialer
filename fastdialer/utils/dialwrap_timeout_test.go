@@ -5,14 +5,17 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer/internal/testnet"
 	"github.com/projectdiscovery/utils/errkit"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,8 +45,8 @@ func TestFirstDialTimeoutCached(t *testing.T) {
 				ctx, cancel := tc.ctx()
 				_, err = dw.DialContext(ctx, "", "")
 				cancel()
-				require.Error(t, err)
-				require.Eventually(t, func() bool { return dw.errUntil.Load() != 0 }, time.Second, 5*time.Millisecond, "the timeout wasn't cached: %v", err)
+				requireFiltered(t, err)
+				require.NotZero(t, dw.errUntil.Load(), "the timeout wasn't cached")
 
 				start := time.Now()
 				_, err = dw.DialContext(context.Background(), "", "")
@@ -53,6 +56,89 @@ func TestFirstDialTimeoutCached(t *testing.T) {
 			}
 		})
 	}
+}
+
+// requireFiltered asserts err is the temporary ErrPortFiltered of a dial that
+// got no answer, not a cancellation.
+func requireFiltered(t *testing.T, err error) {
+	t.Helper()
+	require.True(t, errkit.Is(err, ErrPortFiltered), "got %v", err)
+	require.False(t, errkit.Is(err, ErrInflightCancel), "got %v", err)
+	require.Equal(t, errkit.ErrKindNetworkTemporary, errkit.GetErrorKind(err))
+}
+
+// lateTimeoutDialer returns a dialer whose connects get no answer: each
+// fails with a timeout delay after its context ends, as the dial of the
+// operating system returns a moment after its deadline.
+func lateTimeoutDialer(delay time.Duration) *net.Dialer {
+	return &net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		<-ctx.Done()
+		time.Sleep(delay)
+		return os.ErrDeadlineExceeded
+	}}
+}
+
+// TestFirstDialOutlivesDeadline ensures a first dial that times out at the
+// deadline of its caller's context gives ErrPortFiltered to that caller, and
+// to the callers waiting on it with the same deadline, even though their
+// contexts end before the dial returns. A caller with an earlier deadline
+// gives up without waiting.
+func TestFirstDialOutlivesDeadline(t *testing.T) {
+	port := acceptingAddr(t)
+	dw := newTestWrap(t, lateTimeoutDialer(100*time.Millisecond), port)
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+
+	errs := make(chan error, 3)
+	go func() {
+		_, err := dw.DialContext(ctx, "", "")
+		errs <- err
+	}()
+	require.Eventually(t, dw.busyFirstConnection.Load, time.Second, time.Millisecond)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := dw.DialContext(ctx, "", "")
+			errs <- err
+		}()
+	}
+
+	short, cancelShort := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelShort()
+	_, err := dw.DialContext(short, "", "")
+	require.True(t, errkit.Is(err, ErrInflightCancel), "got %v", err)
+	require.Zero(t, dw.errUntil.Load(), "waited for the first dial")
+
+	for i := 0; i < 3; i++ {
+		requireFiltered(t, <-errs)
+	}
+	require.NotZero(t, dw.errUntil.Load(), "the timeout wasn't cached")
+}
+
+// TestFirstDialReportedBeforeReturn ensures the first dial is passed to the
+// attempt hook before any caller gets its result, so a caller that counts
+// timeouts with the hook finds this one counted.
+func TestFirstDialReportedBeforeReturn(t *testing.T) {
+	dialer, _ := countingDialer(func(int32) error {
+		time.Sleep(50 * time.Millisecond)
+		return os.ErrDeadlineExceeded
+	})
+	dw := newTestWrap(t, dialer, acceptingAddr(t))
+	var reported atomic.Bool
+	dw.SetAttemptHook(func(error) {
+		time.Sleep(100 * time.Millisecond)
+		reported.Store(true)
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := dw.DialContext(context.Background(), "", "")
+			assert.True(t, errkit.Is(err, ErrPortFiltered), "got %v", err)
+			assert.True(t, reported.Load(), "returned before the dial was reported")
+		}()
+	}
+	wg.Wait()
 }
 
 // TestFirstDialGivenUpNotCached ensures a first dial the caller gave up on, by

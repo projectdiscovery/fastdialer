@@ -112,10 +112,14 @@ type DialWrap struct {
 	completedFirstConnection *atomic.Bool
 	firstConnectionDuration  time.Duration
 	mu                       sync.RWMutex
-	// error returned by first connection
-	err error
-
-	firstConnCond *sync.Cond
+	// firstDone is closed once the first connection completed.
+	firstDone chan struct{}
+	// firstDeadline is when the first connection gives up, in unix
+	// nanoseconds, or 0 when it has no deadline.
+	firstDeadline atomic.Int64
+	// errMu guards err, the error returned by first connection
+	errMu sync.Mutex
+	err   error
 }
 
 // NewDialWrap creates a new dial wrap instance and returns it.
@@ -129,7 +133,7 @@ func NewDialWrap(dialer *net.Dialer, ips []string, network, address, port string
 		network:                  network,
 		address:                  address,
 		port:                     port,
-		firstConnCond:            sync.NewCond(&sync.Mutex{}),
+		firstDone:                make(chan struct{}),
 	}
 	for _, ip := range ips {
 		parsed := net.ParseIP(ip)
@@ -156,40 +160,60 @@ func NewDialWrap(dialer *net.Dialer, ips []string, network, address, port string
 // DialContext is the main entry point for dialing
 func (d *DialWrap) DialContext(ctx context.Context, _ string, _ string) (net.Conn, error) {
 	// Once the first connection completed, a dial needs no coordination with
-	// it, nor the goroutine and channel of hasCompletedFirstConnection.
+	// it.
 	if d.completedFirstConnection.Load() {
 		return d.dialAfterFirst(ctx)
 	}
 	// The caller that starts the first connection waits for it alone. Its
 	// completion is signalled before the connection is handed over, so also
 	// waiting on that signal could dial again and leak the first connection.
+	// It waits even once ctx is done: the dial stops with ctx, and only its
+	// result tells a timeout of the address from a caller that gave up.
 	if first := d.doFirstConnection(ctx); first != nil {
-		select {
-		case res, ok := <-first:
-			if !ok {
+		res, ok := <-first
+		if !ok {
+			return d.dialAfterFirst(ctx)
+		}
+		if res.Conn != nil {
+			// check expiry
+			if res.expiry.Before(time.Now()) {
+				_ = res.Close()
 				return d.dialAfterFirst(ctx)
 			}
-			if res.Conn != nil {
-				// check expiry
-				if res.expiry.Before(time.Now()) {
-					_ = res.Close()
-					return d.dialAfterFirst(ctx)
-				}
-				return res.Conn, nil
-			}
-			// the error of this caller's own first dial
-			return nil, res.error
-		case <-ctx.Done():
-			go closeDialResults(first)
-			return nil, errkit.Append(ErrInflightCancel, ctx.Err())
+			return res.Conn, nil
 		}
+		// the error of this caller's own first dial
+		return nil, res.error
 	}
+	if err := d.waitFirstConnection(ctx); err != nil {
+		return nil, err
+	}
+	return d.dialAfterFirst(ctx)
+}
+
+// waitFirstConnection waits for the first connection to complete. A caller
+// whose ctx is done gives up, unless the first connection has completed or
+// gives up by the deadline of ctx: its result is then this caller's too,
+// rather than a cancellation that depends on which one was seen first.
+func (d *DialWrap) waitFirstConnection(ctx context.Context) error {
 	select {
-	case <-d.hasCompletedFirstConnection(ctx):
-		return d.dialAfterFirst(ctx)
+	case <-d.firstDone:
+		return nil
 	case <-ctx.Done():
-		return nil, errkit.Append(ErrInflightCancel, ctx.Err())
 	}
+	if !d.completedFirstConnection.Load() && !d.firstEndsBy(ctx) {
+		return errkit.Append(ErrInflightCancel, ctx.Err())
+	}
+	<-d.firstDone
+	return nil
+}
+
+// firstEndsBy reports whether ctx ended at its deadline and the first
+// connection gives up no later than that deadline.
+func (d *DialWrap) firstEndsBy(ctx context.Context) bool {
+	first := d.firstDeadline.Load()
+	deadline, ok := ctx.Deadline()
+	return first != 0 && ok && errors.Is(ctx.Err(), context.DeadlineExceeded) && first <= deadline.UnixNano()
 }
 
 // dialAfterFirst dials once the first connection has completed. While the
@@ -222,8 +246,8 @@ func (d *DialWrap) cachedErr() error {
 	if until == 0 || time.Now().UnixNano() >= until {
 		return nil
 	}
-	d.firstConnCond.L.Lock()
-	defer d.firstConnCond.L.Unlock()
+	d.errMu.Lock()
+	defer d.errMu.Unlock()
 	return d.err
 }
 
@@ -243,15 +267,6 @@ func (d *DialWrap) reportAttempt(err error) {
 	}
 }
 
-// closeDialResults closes connections delivered after their caller gave up.
-func closeDialResults(results <-chan *dialResult) {
-	for res := range results {
-		if res.Conn != nil {
-			_ = res.Close()
-		}
-	}
-}
-
 func (d *DialWrap) doFirstConnection(ctx context.Context) chan *dialResult {
 	// Claim the first dial in one atomic step; a separate Load and Store would
 	// let two callers both see false and each start a first dial (#666).
@@ -259,6 +274,10 @@ func (d *DialWrap) doFirstConnection(ctx context.Context) chan *dialResult {
 		return nil
 	}
 	now := time.Now()
+	deadline := d.deadline(ctx, now)
+	if !deadline.IsZero() {
+		d.firstDeadline.Store(deadline.UnixNano())
+	}
 
 	size := len(d.addrs)
 	ch := make(chan *dialResult, size)
@@ -267,9 +286,12 @@ func (d *DialWrap) doFirstConnection(ctx context.Context) chan *dialResult {
 	go func() {
 		defer close(ch)
 
-		conns, cache, err := d.dialAllParallel(ctx)
+		conns, cache, err := d.dialAllParallel(ctx, deadline)
+		// before completion, so every caller handed the result of this
+		// dial finds it counted by the attempt hook
+		d.reportAttempt(err)
 
-		d.firstConnCond.L.Lock()
+		d.errMu.Lock()
 		d.SetFirstConnectionDuration(time.Since(now))
 		d.err = err
 		if err != nil && cache && d.errTTL > 0 {
@@ -278,10 +300,8 @@ func (d *DialWrap) doFirstConnection(ctx context.Context) chan *dialResult {
 			d.errUntil.Store(time.Now().Add(d.errTTL).UnixNano())
 		}
 		d.completedFirstConnection.Store(true)
-		d.firstConnCond.Broadcast()
-		d.firstConnCond.L.Unlock()
-
-		d.reportAttempt(err)
+		close(d.firstDone)
+		d.errMu.Unlock()
 
 		if err != nil {
 			ch <- &dialResult{error: err}
@@ -294,41 +314,16 @@ func (d *DialWrap) doFirstConnection(ctx context.Context) chan *dialResult {
 	return ch
 }
 
-func (d *DialWrap) hasCompletedFirstConnection(ctx context.Context) chan struct{} {
-	ch := make(chan struct{}, 1)
-
-	go func() {
-		defer close(ch)
-
-		// Check immediately first
-		if d.completedFirstConnection.Load() {
-			return
-		}
-
-		d.firstConnCond.L.Lock()
-		defer d.firstConnCond.L.Unlock()
-
-		for !d.completedFirstConnection.Load() {
-			if ctx.Err() != nil {
-				return
-			}
-			d.firstConnCond.Wait()
-		}
-	}()
-	return ch
-}
-
-// dialAllParallel connects to all the given addresses in parallel, returning
-// immediately when the first successful connection is established.
-// Remaining dial attempts are canceled to avoid unnecessary delays.
+// dialAllParallel connects to all the given addresses in parallel, by
+// deadline unless it is zero, returning immediately when the first successful
+// connection is established. Remaining dial attempts are canceled to avoid
+// unnecessary delays.
 //
 // When every dial fails, it reports whether later dials may be answered with
 // the error: not when the dial was cancelled or the local machine ran out of
 // a resource, since that says nothing about the target.
-func (d *DialWrap) dialAllParallel(ctx context.Context) ([]*dialResult, bool, error) {
+func (d *DialWrap) dialAllParallel(ctx context.Context, deadline time.Time) ([]*dialResult, bool, error) {
 	callerCtx, start := ctx, time.Now()
-	// check / adjust deadline
-	deadline := d.deadline(ctx, time.Now())
 	if !deadline.IsZero() {
 		if d, ok := ctx.Deadline(); !ok || deadline.Before(d) {
 			subCtx, cancel := context.WithDeadline(ctx, deadline)
