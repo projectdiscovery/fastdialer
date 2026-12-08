@@ -8,10 +8,10 @@ require (
 	github.com/docker/go-units v0.5.0
 	github.com/miekg/dns v1.1.62
 	github.com/projectdiscovery/goleak v0.0.0-20240729222606-a7d18edc33f8
-	github.com/projectdiscovery/hmap v0.0.106
-	github.com/projectdiscovery/networkpolicy v0.1.60
-	github.com/projectdiscovery/retryabledns v1.0.121
-	github.com/projectdiscovery/utils v0.11.17
+	github.com/projectdiscovery/hmap v0.0.108
+	github.com/projectdiscovery/networkpolicy v0.1.61
+	github.com/projectdiscovery/retryabledns v1.0.122
+	github.com/projectdiscovery/utils v0.12.0
 	github.com/refraction-networking/utls v1.8.2
 	github.com/stretchr/testify v1.12.1
 	github.com/zmap/zcrypto v0.0.0-20261015050653-aa1de3126e87
@@ -52,7 +52,7 @@ require (
 	golang.org/x/crypto v0.57.0 // indirect
 	golang.org/x/exp v0.0.0-20250106191152-7588d65b2ba8 // indirect
 	golang.org/x/mod v0.41.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	golang.org/x/tools v0.49.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
