@@ -3,11 +3,11 @@ module github.com/projectdiscovery/fastdialer
 go 1.26.0
 
 require (
-	github.com/Mzack9999/gcache v0.0.0-20230410081825-519e28eab057
 	github.com/dimchansky/utfbom v1.1.1
 	github.com/docker/go-units v0.5.0
 	github.com/miekg/dns v1.1.62
-	github.com/projectdiscovery/goleak v0.0.0-20240729222606-a7d18edc33f8
+	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c
+	github.com/projectdiscovery/goleak v0.0.0-20261209214748-9c67456d68da
 	github.com/projectdiscovery/hmap v0.0.108
 	github.com/projectdiscovery/networkpolicy v0.1.61
 	github.com/projectdiscovery/retryabledns v1.0.122
