@@ -14,7 +14,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/Mzack9999/gcache"
+	"github.com/projectdiscovery/gcache"
 	gounit "github.com/docker/go-units"
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/hmap/store/hybrid"
