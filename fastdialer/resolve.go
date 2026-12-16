@@ -150,13 +150,43 @@ func (d *Dialer) resolveWithSearch(ctx context.Context, hostname string) (*retry
 	return nil, ResolveHostError
 }
 
+// negativeCacheKey returns the key under which negDnsCache keeps the negative
+// answer of a search candidate apart from the answer of a direct lookup.
+func negativeCacheKey(name string, search bool) string {
+	if !search {
+		return name
+	}
+	return "\x00search:" + name
+}
+
+// negativeCached reports whether name recently had no address.
+func (d *Dialer) negativeCached(name string, search bool) bool {
+	if d.negDnsCache == nil {
+		return false
+	}
+	if _, err := d.negDnsCache.GetIFPresent(name); err == nil {
+		return true
+	}
+	if search {
+		if _, err := d.negDnsCache.GetIFPresent(negativeCacheKey(name, true)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// cacheNegative remembers that name recently had no address.
+func (d *Dialer) cacheNegative(name string, search bool) {
+	if d.negDnsCache != nil {
+		_ = d.negDnsCache.Set(negativeCacheKey(name, search), struct{}{})
+	}
+}
+
 // lookup asks the resolvers for the addresses of name, without search-domain
 // expansion. search tells that name was built from a search domain.
 func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryabledns.DNSData, lookupResult, error) {
-	if d.negDnsCache != nil {
-		if _, err := d.negDnsCache.GetIFPresent(name); err == nil {
-			return nil, lookupNegative, nil
-		}
+	if d.negativeCached(name, search) {
+		return nil, lookupNegative, nil
 	}
 
 	if search {
@@ -168,14 +198,23 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 			client = d.sysClient
 		}
 		data, result, err := addrsResult(queryAddrs(ctx, client, name, nil))
-		if result == lookupNegative && d.negDnsCache != nil {
-			_ = d.negDnsCache.Set(name, struct{}{})
+		if result == lookupNegative {
+			// search candidates go to the system resolvers only, so their
+			// negative answer can't answer a direct lookup, which asks all
+			d.cacheNegative(name, true)
 		}
 		return data, result, err
 	}
 
 	a, aaaa := resolveAddrs(ctx, d.dnsclient, name)
 	data, result, err := addrsResult(a, aaaa)
+	if result == lookupFound && !a.answered() {
+		// the A query got no definitive answer, so an AAAA address alone
+		// doesn't prove the name has no IPv4 address: don't cache it as
+		// IPv6-only
+		result = lookupFailed
+		err = errors.Join(a.err, aaaa.err)
+	}
 	cacheNegative := true
 	switch {
 	case result == lookupNegative:
@@ -201,8 +240,8 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 			data, _, _ = addrsResult(a, again)
 		}
 	}
-	if result == lookupNegative && cacheNegative && d.negDnsCache != nil {
-		_ = d.negDnsCache.Set(name, struct{}{})
+	if result == lookupNegative && cacheNegative {
+		d.cacheNegative(name, false)
 	}
 	return data, result, err
 }
