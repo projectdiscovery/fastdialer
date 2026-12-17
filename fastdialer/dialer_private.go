@@ -400,6 +400,10 @@ func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (c
 
 	if opts.shouldUseTLS {
 		tlsconfigCopy := opts.tlsconfig.Clone()
+		if tlsconfigCopy.VerifyPeerCertificate != nil {
+			// crypto/tls skips VerifyPeerCertificate on resumed sessions
+			tlsconfigCopy.ClientSessionCache = nil
+		}
 
 		switch {
 		case d.options.SNIName != "":

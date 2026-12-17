@@ -3,6 +3,8 @@ package fastdialer
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net"
 	"os"
 	"sync"
@@ -170,6 +172,30 @@ func TestDialTLSResumesSessions(t *testing.T) {
 		require.Equal(t, wantResumed, conn.(*tls.Conn).ConnectionState().DidResume, "dial %d", i)
 		_ = conn.Close()
 	}
+}
+
+// TestDialTLSCloneRunsVerifyPeerCertificate ensures a clone of the default
+// config that adds VerifyPeerCertificate runs it, even when the shared
+// session cache has a session for the server.
+func TestDialTLSCloneRunsVerifyPeerCertificate(t *testing.T) {
+	srv := newTLSServer(t, &tls.Config{MaxVersion: tls.VersionTLS12})
+	d := newFallbackTestDialer(t, nil)
+	addr := hostPort(t, srv)
+
+	conn, err := d.DialTLS(context.Background(), "tcp", addr)
+	require.NoError(t, err)
+	_ = conn.Close()
+
+	checkErr := errors.New("certificate rejected")
+	config := DefaultTLSConfig.Clone()
+	config.VerifyPeerCertificate = func([][]byte, [][]*x509.Certificate) error {
+		return checkErr
+	}
+	conn, err = d.DialTLSWithConfig(context.Background(), "tcp", addr, config)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.ErrorIs(t, err, checkErr)
 }
 
 // alpnRejectingServer starts a TLS server that accepts only the imap
