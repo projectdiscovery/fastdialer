@@ -13,9 +13,9 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/projectdiscovery/gcache"
 	gounit "github.com/docker/go-units"
 	"github.com/miekg/dns"
-	"github.com/projectdiscovery/gcache"
 	"github.com/projectdiscovery/hmap/store/hybrid"
 	"github.com/projectdiscovery/networkpolicy"
 	"github.com/projectdiscovery/retryabledns"
@@ -158,9 +158,7 @@ func NewDialer(options Options) (*Dialer, error) {
 	var dialerHistory gcache.Cache[string, string]
 	if options.WithDialerHistory {
 		// in memory: a disk store serialised every dial on its write lock
-		dialerHistory = newLazyCache(func() gcache.Cache[string, string] {
-			return gcache.New[string, string](dialCacheSize).LRU().Build()
-		})
+		dialerHistory = gcache.New[string, string](dialCacheSize).LRU().Build()
 	}
 	// when loading in memory set max size to 10 MB
 	var (
@@ -175,9 +173,7 @@ func NewDialer(options Options) (*Dialer, error) {
 			return nil, err
 		}
 	default: // Memory
-		dnsCache = newLazyCache(func() gcache.Cache[string, *retryabledns.DNSData] {
-			return gcache.New[string, *retryabledns.DNSData](dnsCacheSize).Build()
-		})
+		dnsCache = gcache.New[string, *retryabledns.DNSData](dnsCacheSize).Build()
 	}
 
 	var dialerTLSData *hybrid.HybridMap
@@ -222,24 +218,20 @@ func NewDialer(options Options) (*Dialer, error) {
 	}
 
 	d := &Dialer{
-		mDnsCache:     dnsCache,
-		hmDnsCache:    hmDnsCache,
-		hostsFileData: hostsFileData,
-		dialerHistory: dialerHistory,
-		dialerTLSData: dialerTLSData,
-		dialer:        dialer,
-		proxyDialer:   options.ProxyDialer,
-		options:       &options,
-		networkpolicy: np,
-		searchDomains: searchDomains,
-		ndots:         ndots,
-		dialCache: newLazyCache(func() gcache.Cache[string, *utils.DialWrap] {
-			return gcache.New[string, *utils.DialWrap](dialCacheSize).Build()
-		}),
-		dialErrorTTL: options.DialErrorCacheTTL,
-		tlsQuirks: newLazyCache(func() gcache.Cache[string, tlsQuirk] {
-			return gcache.New[string, tlsQuirk](dialCacheSize).LRU().Build()
-		}),
+		mDnsCache:        dnsCache,
+		hmDnsCache:       hmDnsCache,
+		hostsFileData:    hostsFileData,
+		dialerHistory:    dialerHistory,
+		dialerTLSData:    dialerTLSData,
+		dialer:           dialer,
+		proxyDialer:      options.ProxyDialer,
+		options:          &options,
+		networkpolicy:    np,
+		searchDomains:    searchDomains,
+		ndots:            ndots,
+		dialCache:        gcache.New[string, *utils.DialWrap](dialCacheSize).Build(),
+		dialErrorTTL:     options.DialErrorCacheTTL,
+		tlsQuirks:        gcache.New[string, tlsQuirk](dialCacheSize).LRU().Build(),
 		resolutionsGroup: &singleflight.Group{},
 	}
 
@@ -253,15 +245,11 @@ func NewDialer(options Options) (*Dialer, error) {
 		negativeTTL = DefaultNegativeDNSCacheTTL
 	}
 	if negativeTTL > 0 {
-		d.negDnsCache = newLazyCache(func() gcache.Cache[string, struct{}] {
-			return gcache.New[string, struct{}](dnsCacheSize).LRU().Expiration(negativeTTL).Build()
-		})
+		d.negDnsCache = gcache.New[string, struct{}](dnsCacheSize).LRU().Expiration(negativeTTL).Build()
 	}
 
 	if options.MaxTemporaryErrors > 0 && options.MaxTemporaryToPermanentDuration > 0 {
-		d.dialTimeoutErrors = newLazyCache(func() gcache.Cache[string, *atomic.Uint32] {
-			return gcache.New[string, *atomic.Uint32](dialCacheSize).Expiration(options.MaxTemporaryToPermanentDuration).Build()
-		})
+		d.dialTimeoutErrors = gcache.New[string, *atomic.Uint32](dialCacheSize).Expiration(options.MaxTemporaryToPermanentDuration).Build()
 	}
 
 	return d, nil
