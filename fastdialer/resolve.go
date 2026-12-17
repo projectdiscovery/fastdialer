@@ -153,8 +153,15 @@ func (d *Dialer) resolveWithSearch(ctx context.Context, hostname string) (*retry
 // lookup asks the resolvers for the addresses of name, without search-domain
 // expansion. search tells that name was built from a search domain.
 func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryabledns.DNSData, lookupResult, error) {
+	// search candidates get their own negative key so a miss from the system
+	// resolvers can't hide the same name from a direct lookup
+	negativeKey := name
+	if search && d.negDnsCache != nil {
+		negativeKey = "\x00search:" + name
+	}
+
 	if d.negDnsCache != nil {
-		if _, err := d.negDnsCache.GetIFPresent(name); err == nil {
+		if _, err := d.negDnsCache.GetIFPresent(negativeKey); err == nil {
 			return nil, lookupNegative, nil
 		}
 	}
@@ -169,13 +176,20 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 		}
 		data, result, err := addrsResult(queryAddrs(ctx, client, name, nil))
 		if result == lookupNegative && d.negDnsCache != nil {
-			_ = d.negDnsCache.Set(name, struct{}{})
+			_ = d.negDnsCache.Set(negativeKey, struct{}{})
 		}
 		return data, result, err
 	}
 
 	a, aaaa := resolveAddrs(ctx, d.dnsclient, name)
 	data, result, err := addrsResult(a, aaaa)
+	if result == lookupFound && !a.answered() {
+		// the A query got no definitive answer, so an AAAA address alone
+		// doesn't prove the name has no IPv4 address: don't cache it as
+		// IPv6-only
+		result = lookupFailed
+		err = errors.Join(a.err, aaaa.err)
+	}
 	cacheNegative := true
 	switch {
 	case result == lookupNegative:
@@ -202,7 +216,7 @@ func (d *Dialer) lookup(ctx context.Context, name string, search bool) (*retryab
 		}
 	}
 	if result == lookupNegative && cacheNegative && d.negDnsCache != nil {
-		_ = d.negDnsCache.Set(name, struct{}{})
+		_ = d.negDnsCache.Set(negativeKey, struct{}{})
 	}
 	return data, result, err
 }

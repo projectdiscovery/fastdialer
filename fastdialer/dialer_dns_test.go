@@ -175,6 +175,59 @@ func TestLookupSplitHorizon(t *testing.T) {
 	}
 }
 
+// TestLookupTimedOutAIsNotCached ensures an A query that timed out doesn't
+// leave an AAAA answer cached as if the name had no IPv4 address.
+func TestLookupTimedOutAIsNotCached(t *testing.T) {
+	var timeoutA atomic.Bool
+	timeoutA.Store(true)
+	addr := serveDNS(t, dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		q := r.Question[0]
+		if q.Qtype == dns.TypeA && timeoutA.Load() {
+			return
+		}
+		msg := new(dns.Msg)
+		msg.SetReply(r)
+		if q.Qtype == dns.TypeA {
+			msg.Answer = append(msg.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.1")})
+		} else {
+			msg.Answer = append(msg.Answer, &dns.AAAA{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::1")})
+		}
+		_ = w.WriteMsg(msg)
+	}))
+	base := &zone{addr: addr}
+	d := newDNSTestDialer(t, nil, base, func(o *Options) { o.MaxRetries = 1 })
+
+	_, err := d.GetDNSData("v6.test")
+	require.True(t, errkit.Is(err, ErrDNSResolveFailed), "got %v", err)
+	require.False(t, errkit.Is(err, ResolveHostError))
+	require.Equal(t, errkit.ErrKindNetworkTemporary, errkit.GetErrorKind(err))
+	_, cacheErr := d.mDnsCache.GetIFPresent("v6.test")
+	require.Error(t, cacheErr, "a failed lookup is cached")
+
+	timeoutA.Store(false)
+	data, err := d.GetDNSData("v6.test")
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.0.2.1"}, data.A)
+	require.Equal(t, []string{"2001:db8::1"}, data.AAAA)
+}
+
+// TestLookupSearchNegativeDoesNotShadowDirect ensures a negative answer for a
+// search candidate from the system resolvers doesn't hide the name from the
+// base resolvers on a direct lookup.
+func TestLookupSearchNegativeDoesNotShadowDirect(t *testing.T) {
+	system := startZone(t, nil)
+	base := startZone(t, map[string][]string{"svc.corp.internal": {"192.0.2.5"}})
+	d := newDNSTestDialer(t, system, base, nil)
+	d.searchDomains, d.ndots = []string{"corp.internal"}, 5
+
+	_, err := d.GetDNSData("svc")
+	require.True(t, errkit.Is(err, ResolveHostError), "got %v", err)
+
+	data, err := d.GetDNSData("svc.corp.internal")
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.0.2.5"}, data.A)
+}
+
 // TestLookupSearchDomains ensures, with a Kubernetes resolv.conf (ndots:5 and
 // three search domains), that the search candidates of an external name cost
 // one query each and go to the system resolver only.
