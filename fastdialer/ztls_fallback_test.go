@@ -281,6 +281,7 @@ func TestCanFallbackToZTLS(t *testing.T) {
 	for name, err := range map[string]error{
 		"not TLS": tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
 		"timeout": os.ErrDeadlineExceeded,
+		"ALPN":    &net.OpError{Op: "remote error", Err: errors.New("tls: no application protocol")},
 	} {
 		if dialer.canFallbackToZTLS(context.Background(), allowed(), err) {
 			t.Errorf("%s: should not fall back", name)
