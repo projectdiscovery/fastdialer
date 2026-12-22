@@ -8,10 +8,10 @@ require (
 	github.com/miekg/dns v1.1.62
 	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c
 	github.com/projectdiscovery/goleak v0.0.0-20261209214748-9c67456d68da
-	github.com/projectdiscovery/hmap v0.0.108
-	github.com/projectdiscovery/networkpolicy v0.1.62
-	github.com/projectdiscovery/retryabledns v1.1.0
-	github.com/projectdiscovery/utils v0.12.1
+	github.com/projectdiscovery/hmap v0.0.109
+	github.com/projectdiscovery/networkpolicy v0.1.63
+	github.com/projectdiscovery/retryabledns v1.1.1
+	github.com/projectdiscovery/utils v0.12.2
 	github.com/refraction-networking/utls v1.8.2
 	github.com/stretchr/testify v1.12.1
 	github.com/zmap/zcrypto v0.0.0-20261015050653-aa1de3126e87
