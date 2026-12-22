@@ -32,7 +32,7 @@ func loadHostsFile(hm *hybrid.HybridMap, max int) error {
 	dnsDatas := make(map[string]retryabledns.DNSData)
 	scanner := bufio.NewScanner(utfbom.SkipOnly(file))
 	for scanner.Scan() {
-		if max > 0 && len(dnsDatas) == MaxHostsEntires {
+		if max > 0 && len(dnsDatas) >= max {
 			break
 		}
 		ip, hosts := HandleHostLine(scanner.Text())
@@ -50,6 +50,9 @@ func loadHostsFile(hm *hybrid.HybridMap, max int) error {
 			}
 			dnsdata, ok := dnsDatas[host]
 			if !ok {
+				if max > 0 && len(dnsDatas) >= max {
+					break
+				}
 				dnsdata = retryabledns.DNSData{Host: host}
 			}
 			if isIPv4 {
