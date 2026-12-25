@@ -63,6 +63,9 @@ func loadHostsFile(hm *hybrid.HybridMap, max int) error {
 			dnsDatas[host] = dnsdata
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
 	for host, dnsdata := range dnsDatas {
 		dnsdataBytes, _ := dnsdata.Marshal()
 		_ = hm.Set(host, dnsdataBytes)

@@ -61,6 +61,7 @@ func loadResolverFile(opt Options) (*ResolverConfig, error) {
 	}()
 
 	config := &ResolverConfig{Ndots: opt.Ndots}
+	var domainFallback string
 	scanner := bufio.NewScanner(utfbom.SkipOnly(file))
 
 	for scanner.Scan() {
@@ -101,9 +102,10 @@ func loadResolverFile(opt Options) (*ResolverConfig, error) {
 				config.SearchDomains = append(config.SearchDomains, fields[1:]...)
 			}
 		case "domain":
-			// per resolv.conf(5), domain is used when search is absent
-			if len(config.SearchDomains) == 0 && len(fields) > 1 {
-				config.SearchDomains = append(config.SearchDomains, fields[1])
+			// per resolv.conf(5), domain is used only when search is absent
+			// (defer applying until EOF so a later search line supersedes it)
+			if len(fields) > 1 {
+				domainFallback = fields[1]
 			}
 		case "options":
 			for _, opt := range fields[1:] {
@@ -115,6 +117,13 @@ func loadResolverFile(opt Options) (*ResolverConfig, error) {
 				}
 			}
 		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if len(config.SearchDomains) == 0 && domainFallback != "" {
+		config.SearchDomains = []string{domainFallback}
 	}
 
 	config.SearchDomains = dedupeStrings(config.SearchDomains)
