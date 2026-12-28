@@ -170,7 +170,14 @@ func NewDialer(options Options) (*Dialer, error) {
 
 	switch options.CacheType {
 	case Hybrid, Disk:
-		hmDnsCache, err = hybrid.New(hybrid.DefaultHybridOptions)
+		hmOptions := hybrid.DefaultHybridOptions
+		if options.ResolutionCacheExpiry > 0 {
+			// the memory layer of a hybrid map evicts to disk without an
+			// expiry, so keep every answer on disk, where it has one
+			hmOptions.Type = hybrid.Disk
+			hmOptions.DiskExpirationTime = options.ResolutionCacheExpiry
+		}
+		hmDnsCache, err = hybrid.New(hmOptions)
 		if err != nil {
 			return nil, err
 		}

@@ -550,3 +550,24 @@ func TestResolutionCacheExpiryFailedRelookup(t *testing.T) {
 	_, cacheErr := d.mDnsCache.GetIFPresent("flaky.test")
 	require.Error(t, cacheErr, "the expired answer was reused")
 }
+
+// TestResolutionCacheExpiryHybrid ensures the expiry applies to the hybrid
+// and disk DNS caches too.
+func TestResolutionCacheExpiryHybrid(t *testing.T) {
+	for _, cacheType := range []CacheType{Hybrid, Disk} {
+		base := startZone(t, map[string][]string{"hyb.test": {"192.0.2.1"}})
+		d := newDNSTestDialer(t, nil, base, func(o *Options) {
+			o.CacheType = cacheType
+			o.ResolutionCacheExpiry = 2 * time.Second
+		})
+		data, err := d.GetDNSData("hyb.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.1"}, data.A)
+
+		base.set("hyb.test", []string{"192.0.2.2"})
+		time.Sleep(2200 * time.Millisecond)
+		data, err = d.GetDNSData("hyb.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.2"}, data.A, "cache type %v", cacheType)
+	}
+}

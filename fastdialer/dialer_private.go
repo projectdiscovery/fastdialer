@@ -308,7 +308,7 @@ func (d *Dialer) cachedDialWrap(opts *dialOptions) (*utils.DialWrap, bool) {
 		// remove the wrap another flight just cached instead.
 		return nil, false
 	}
-	if d.resolutionExpired(opts) {
+	if d.resolutionExpired(opts, dw) {
 		// the DNS answer the wrap was built from expired: resolve again
 		// rather than dial the addresses it still holds
 		return nil, false
@@ -325,14 +325,24 @@ func (d *Dialer) cachedDialWrap(opts *dialOptions) (*utils.DialWrap, bool) {
 
 // resolutionExpired reports whether a cached DialWrap must not be reused
 // because Options.ResolutionCacheExpiry is set and the name no longer has a
-// cached answer. Literal addresses, pinned ips and hosts-file names do not
-// expire this way.
-func (d *Dialer) resolutionExpired(opts *dialOptions) bool {
+// cached answer, or its cached answer no longer holds every address of dw.
+// Literal addresses, pinned ips and hosts-file names do not expire this way.
+func (d *Dialer) resolutionExpired(opts *dialOptions, dw *utils.DialWrap) bool {
 	if d.options.ResolutionCacheExpiry <= 0 || opts.fixedIP != "" || opts.hostname == "" || iputil.IsIP(opts.hostname) {
 		return false
 	}
-	_, ok := d.cachedDNSData(opts.hostname)
-	return !ok
+	data, ok := d.cachedDNSData(opts.hostname)
+	if !ok {
+		return true
+	}
+	// the wrap can outlive the answer it was built from: once the name was
+	// resolved again, an address the new answer dropped must not be dialed
+	for ip := range dw.AllIPs() {
+		if !slices.Contains(data.A, ip) && !slices.Contains(data.AAAA, ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // newDialWrap resolves the address of opts and caches a DialWrap for the ips

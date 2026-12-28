@@ -112,3 +112,32 @@ func TestResolutionCacheExpiryFailedRelookupDoesNotDialStaleIP(t *testing.T) {
 	require.True(t, errkit.Is(err, ErrDNSResolveFailed), "got %v", err)
 	require.EqualValues(t, 1, conns.Load(), "dialed the expired address")
 }
+
+// TestResolutionCacheExpiryWrapOutlivesAnswer ensures a DialWrap built from a
+// cached answer is not reused after that answer expired and the name was
+// resolved again to other addresses.
+func TestResolutionCacheExpiryWrapOutlivesAnswer(t *testing.T) {
+	base := startZone(t, map[string][]string{"late.test": {"127.0.0.1"}})
+	port := listenBanner(t, "127.0.0.1", "0", "one")
+	listenBanner(t, "127.0.0.2", port, "two")
+	d := newDNSTestDialer(t, nil, base, func(o *Options) { o.ResolutionCacheExpiry = 400 * time.Millisecond })
+	target := net.JoinHostPort("late.test", port)
+
+	_, err := d.GetDNSData("late.test")
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+	// built from the cached answer, so it expires after the answer does
+	conn, err := d.Dial(context.Background(), "tcp", target)
+	require.NoError(t, err)
+	require.Equal(t, "one", readBanner(t, conn))
+
+	base.set("late.test", []string{"127.0.0.2"})
+	time.Sleep(250 * time.Millisecond)
+	data, err := d.GetDNSData("late.test")
+	require.NoError(t, err)
+	require.Equal(t, []string{"127.0.0.2"}, data.A)
+
+	conn, err = d.Dial(context.Background(), "tcp", target)
+	require.NoError(t, err)
+	require.Equal(t, "two", readBanner(t, conn), "reused the wrap of the expired answer")
+}
