@@ -98,8 +98,10 @@ func loadResolverFile(opt Options) (*ResolverConfig, error) {
 
 			config.Resolvers = append(config.Resolvers, net.JoinHostPort(resolverIP, "53"))
 		case "search":
+			// as with the system resolver, the last search line wins: a
+			// later one replaces the list instead of adding to it
 			if len(fields) > 1 {
-				config.SearchDomains = append(config.SearchDomains, fields[1:]...)
+				config.SearchDomains = append([]string(nil), fields[1:]...)
 			}
 		case "domain":
 			// per resolv.conf(5), domain is used only when search is absent

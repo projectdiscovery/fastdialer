@@ -269,6 +269,18 @@ domain second.local
 	require.Equal(t, []string{"second.local"}, config.SearchDomains)
 }
 
+func TestLoadResolverFile_LastSearchLineWins(t *testing.T) {
+	resolvPath := writeResolverFile(t, `
+nameserver 1.1.1.1
+search old.example
+search prod.example corp.example
+`)
+	t.Setenv("RESOLVERS_PATH", resolvPath)
+	config, err := loadResolverFile(Options{MaxResolverEntries: 10})
+	require.NoError(t, err)
+	require.Equal(t, []string{"prod.example", "corp.example"}, config.SearchDomains)
+}
+
 func TestLoadResolverFile_ReturnsScannerError(t *testing.T) {
 	oversized := "# " + string(make([]byte, 70*1024)) + "\nnameserver 1.1.1.1\n"
 	resolvPath := writeResolverFile(t, oversized)
