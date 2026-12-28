@@ -38,9 +38,32 @@ func startZone(t *testing.T, records map[string][]string) *zone {
 
 func startZoneWith(t *testing.T, records map[string][]string, rcode int, delay time.Duration) *zone {
 	t.Helper()
-	z := &zone{records: records, rcode: rcode, delay: delay, queries: map[string]int{}}
+	copied := make(map[string][]string, len(records))
+	for name, addrs := range records {
+		copied[name] = slices.Clone(addrs)
+	}
+	z := &zone{records: copied, rcode: rcode, delay: delay, queries: map[string]int{}}
 	z.addr = serveDNS(t, dns.HandlerFunc(z.handle))
 	return z
+}
+
+// set replaces the addresses of name. A nil addrs removes the name, so later
+// queries get the zone's rcode.
+func (z *zone) set(name string, addrs []string) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if addrs == nil {
+		delete(z.records, name)
+		return
+	}
+	z.records[name] = slices.Clone(addrs)
+}
+
+// setRcode sets the rcode returned for names missing from the zone.
+func (z *zone) setRcode(rcode int) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.rcode = rcode
 }
 
 // serveDNS starts a DNS server answering with handler and returns its
@@ -68,11 +91,15 @@ func (z *zone) handle(w dns.ResponseWriter, r *dns.Msg) {
 	z.total.Add(1)
 	z.mu.Lock()
 	z.queries[name]++
+	addrs, ok := z.records[name]
+	if ok {
+		addrs = slices.Clone(addrs)
+	}
+	rcode := z.rcode
 	z.mu.Unlock()
 
-	addrs, ok := z.records[name]
 	if !ok {
-		msg.Rcode = z.rcode
+		msg.Rcode = rcode
 		_ = w.WriteMsg(msg)
 		return
 	}
@@ -467,4 +494,80 @@ func TestLookupLyingResolver(t *testing.T) {
 			require.GreaterOrEqual(t, asked, 2, name)
 		}
 	})
+}
+
+func TestResolutionCacheExpiry(t *testing.T) {
+	t.Run("expires", func(t *testing.T) {
+		base := startZone(t, map[string][]string{"ttl.test": {"192.0.2.1"}})
+		d := newDNSTestDialer(t, nil, base, func(o *Options) { o.ResolutionCacheExpiry = 100 * time.Millisecond })
+		data, err := d.GetDNSData("ttl.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.1"}, data.A)
+
+		asked := base.total.Load()
+		data, err = d.GetDNSData("ttl.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.1"}, data.A)
+		require.Equal(t, asked, base.total.Load(), "answered from the DNS cache")
+
+		base.set("ttl.test", []string{"192.0.2.2"})
+		time.Sleep(150 * time.Millisecond)
+		data, err = d.GetDNSData("ttl.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.2"}, data.A)
+		require.Greater(t, base.total.Load(), asked)
+	})
+	t.Run("disabled", func(t *testing.T) {
+		base := startZone(t, map[string][]string{"keep.test": {"192.0.2.1"}})
+		d := newDNSTestDialer(t, nil, base, nil)
+		_, err := d.GetDNSData("keep.test")
+		require.NoError(t, err)
+
+		asked := base.total.Load()
+		base.set("keep.test", []string{"192.0.2.2"})
+		time.Sleep(150 * time.Millisecond)
+		data, err := d.GetDNSData("keep.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.1"}, data.A)
+		require.Equal(t, asked, base.total.Load(), "successful answers stay cached")
+	})
+}
+
+// TestResolutionCacheExpiryFailedRelookup ensures a name whose cached answer
+// expired is not answered from that answer when the new lookup fails.
+func TestResolutionCacheExpiryFailedRelookup(t *testing.T) {
+	base := startZone(t, map[string][]string{"flaky.test": {"192.0.2.1"}})
+	d := newDNSTestDialer(t, nil, base, func(o *Options) { o.ResolutionCacheExpiry = 100 * time.Millisecond })
+	data, err := d.GetDNSData("flaky.test")
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.0.2.1"}, data.A)
+
+	base.set("flaky.test", nil)
+	base.setRcode(dns.RcodeServerFailure)
+	time.Sleep(150 * time.Millisecond)
+	_, err = d.GetDNSData("flaky.test")
+	require.True(t, errkit.Is(err, ErrDNSResolveFailed), "got %v", err)
+	_, cacheErr := d.mDnsCache.GetIFPresent("flaky.test")
+	require.Error(t, cacheErr, "the expired answer was reused")
+}
+
+// TestResolutionCacheExpiryHybrid ensures the expiry applies to the hybrid
+// and disk DNS caches too.
+func TestResolutionCacheExpiryHybrid(t *testing.T) {
+	for _, cacheType := range []CacheType{Hybrid, Disk} {
+		base := startZone(t, map[string][]string{"hyb.test": {"192.0.2.1"}})
+		d := newDNSTestDialer(t, nil, base, func(o *Options) {
+			o.CacheType = cacheType
+			o.ResolutionCacheExpiry = 2 * time.Second
+		})
+		data, err := d.GetDNSData("hyb.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.1"}, data.A)
+
+		base.set("hyb.test", []string{"192.0.2.2"})
+		time.Sleep(2200 * time.Millisecond)
+		data, err = d.GetDNSData("hyb.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.2"}, data.A, "cache type %v", cacheType)
+	}
 }

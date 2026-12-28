@@ -170,13 +170,20 @@ func NewDialer(options Options) (*Dialer, error) {
 
 	switch options.CacheType {
 	case Hybrid, Disk:
-		hmDnsCache, err = hybrid.New(hybrid.DefaultHybridOptions)
+		hmOptions := hybrid.DefaultHybridOptions
+		if options.ResolutionCacheExpiry > 0 {
+			// the memory layer of a hybrid map evicts to disk without an
+			// expiry, so keep every answer on disk, where it has one
+			hmOptions.Type = hybrid.Disk
+			hmOptions.DiskExpirationTime = options.ResolutionCacheExpiry
+		}
+		hmDnsCache, err = hybrid.New(hmOptions)
 		if err != nil {
 			return nil, err
 		}
 	default: // Memory
 		dnsCache = newLazyCache(func() gcache.Cache[string, *retryabledns.DNSData] {
-			return gcache.New[string, *retryabledns.DNSData](dnsCacheSize).Build()
+			return buildDNSCache(dnsCacheSize, options.ResolutionCacheExpiry)
 		})
 	}
 
@@ -234,7 +241,7 @@ func NewDialer(options Options) (*Dialer, error) {
 		searchDomains: searchDomains,
 		ndots:         ndots,
 		dialCache: newLazyCache(func() gcache.Cache[string, *utils.DialWrap] {
-			return gcache.New[string, *utils.DialWrap](dialCacheSize).Build()
+			return buildDialCache(dialCacheSize, options.ResolutionCacheExpiry)
 		}),
 		dialErrorTTL: options.DialErrorCacheTTL,
 		tlsQuirks: newLazyCache(func() gcache.Cache[string, tlsQuirk] {
@@ -265,6 +272,26 @@ func NewDialer(options Options) (*Dialer, error) {
 	}
 
 	return d, nil
+}
+
+// buildDNSCache returns the in-memory DNS cache. When expiry is set, answers
+// expire after it and the size cap is kept with LRU eviction.
+func buildDNSCache(size int, expiry time.Duration) gcache.Cache[string, *retryabledns.DNSData] {
+	b := gcache.New[string, *retryabledns.DNSData](size)
+	if expiry > 0 {
+		b = b.LRU().Expiration(expiry)
+	}
+	return b.Build()
+}
+
+// buildDialCache returns the dial cache. When expiry is set, wraps expire
+// after it so they do not outlive the DNS answer they were built from.
+func buildDialCache(size int, expiry time.Duration) gcache.Cache[string, *utils.DialWrap] {
+	b := gcache.New[string, *utils.DialWrap](size)
+	if expiry > 0 {
+		b = b.LRU().Expiration(expiry)
+	}
+	return b.Build()
 }
 
 func createNetworkPolicy(options Options) (*networkpolicy.NetworkPolicy, error) {

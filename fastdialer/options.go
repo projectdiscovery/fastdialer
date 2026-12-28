@@ -124,6 +124,20 @@ type Options struct {
 	// negative cache.
 	DNSNegativeCacheTTL time.Duration
 
+	// ResolutionCacheExpiry is how long a successful lookup is answered from
+	// the DNS cache, of any CacheType, and how long the DialWrap built from that
+	// answer is kept. After it, the name is resolved again and later dials
+	// use the new addresses. A re-lookup that fails is not replaced by the
+	// expired answer.
+	//
+	// With CacheType Hybrid or Disk the disk store keeps the expiry in whole
+	// seconds, so an answer can expire up to a second early, and a value
+	// under a second can expire at once.
+	//
+	// Default is 0, which keeps successful answers until they are evicted or
+	// the Dialer is closed. A negative value is treated as 0.
+	ResolutionCacheExpiry time.Duration
+
 	// DialErrorCacheTTL is how long the failure of the first dial to an
 	// address is returned to later dials of that address without dialing
 	// again. After it, the address is resolved and dialed anew. Failures
