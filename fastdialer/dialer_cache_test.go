@@ -6,7 +6,10 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/miekg/dns"
+	"github.com/projectdiscovery/utils/errkit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,4 +45,70 @@ func TestCachedDialIsValidated(t *testing.T) {
 	conn, err = fd.Dial(context.Background(), "tcp", target)
 	require.NoError(t, err)
 	require.Equal(t, "one", readBanner(t, conn))
+}
+
+// TestResolutionCacheExpiryRedialsNewIP ensures a Dialer with a max age
+// follows a DNS change, while the default keeps dialing the cached address.
+func TestResolutionCacheExpiryRedialsNewIP(t *testing.T) {
+	t.Run("expires", func(t *testing.T) {
+		base := startZone(t, map[string][]string{"move.test": {"127.0.0.1"}})
+		port := listenBanner(t, "127.0.0.1", "0", "one")
+		listenBanner(t, "127.0.0.2", port, "two")
+		d := newDNSTestDialer(t, nil, base, func(o *Options) { o.ResolutionCacheExpiry = 100 * time.Millisecond })
+		target := net.JoinHostPort("move.test", port)
+
+		conn, err := d.Dial(context.Background(), "tcp", target)
+		require.NoError(t, err)
+		require.Equal(t, "one", readBanner(t, conn))
+
+		base.set("move.test", []string{"127.0.0.2"})
+		conn, err = d.Dial(context.Background(), "tcp", target)
+		require.NoError(t, err)
+		require.Equal(t, "one", readBanner(t, conn), "still cached")
+
+		time.Sleep(150 * time.Millisecond)
+		conn, err = d.Dial(context.Background(), "tcp", target)
+		require.NoError(t, err)
+		require.Equal(t, "two", readBanner(t, conn))
+	})
+	t.Run("disabled", func(t *testing.T) {
+		base := startZone(t, map[string][]string{"stay.test": {"127.0.0.1"}})
+		port := listenBanner(t, "127.0.0.1", "0", "one")
+		listenBanner(t, "127.0.0.2", port, "two")
+		d := newDNSTestDialer(t, nil, base, nil)
+		target := net.JoinHostPort("stay.test", port)
+
+		conn, err := d.Dial(context.Background(), "tcp", target)
+		require.NoError(t, err)
+		require.Equal(t, "one", readBanner(t, conn))
+
+		base.set("stay.test", []string{"127.0.0.2"})
+		time.Sleep(150 * time.Millisecond)
+		conn, err = d.Dial(context.Background(), "tcp", target)
+		require.NoError(t, err)
+		require.Equal(t, "one", readBanner(t, conn), "default keeps the cached address")
+	})
+}
+
+// TestResolutionCacheExpiryFailedRelookupDoesNotDialStaleIP ensures that after
+// a cached answer expires, a failed re-lookup fails the dial instead of
+// connecting to the old address.
+func TestResolutionCacheExpiryFailedRelookupDoesNotDialStaleIP(t *testing.T) {
+	base := startZone(t, map[string][]string{"gone.test": {"127.0.0.1"}})
+	addr, conns := countingListener(t)
+	_, port, _ := net.SplitHostPort(addr)
+	d := newDNSTestDialer(t, nil, base, func(o *Options) { o.ResolutionCacheExpiry = 100 * time.Millisecond })
+	target := net.JoinHostPort("gone.test", port)
+
+	conn, err := d.Dial(context.Background(), "tcp", target)
+	require.NoError(t, err)
+	_ = conn.Close()
+	require.Eventually(t, func() bool { return conns.Load() == 1 }, time.Second, 10*time.Millisecond)
+
+	base.set("gone.test", nil)
+	base.setRcode(dns.RcodeServerFailure)
+	time.Sleep(150 * time.Millisecond)
+	_, err = d.Dial(context.Background(), "tcp", target)
+	require.True(t, errkit.Is(err, ErrDNSResolveFailed), "got %v", err)
+	require.EqualValues(t, 1, conns.Load(), "dialed the expired address")
 }
